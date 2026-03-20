@@ -59,16 +59,44 @@ def get_tile_bounds(tile_id: int) -> tuple:
     return (minx, miny, maxx, maxy)
 
 
-def extract_ignition_points(fires_gdf, landscape_path):
+def extract_ignition_points(fires_gdf, landscape_path, wfigs_ignitions=None):
     """
     Extract burnable ignition points from fire perimeters.
 
-    Uses fire centroid if burnable, otherwise samples within perimeter.
+    When WFIGS ignition data is available, uses actual point-of-origin
+    coordinates. Falls back to perimeter centroid for unmatched fires.
+    Burnability is checked at 30m LANDFIRE resolution when available (falls
+    back to 270m landscape band). Non-burnable ignition points are nudged to
+    the nearest burnable cell via expanding-ring search.
     """
-    with rasterio.open(landscape_path) as src:
-        fuel = src.read(4)  # Fuel model band
-        transform = src.transform
-        bounds = src.bounds
+    from shapely.geometry import Point
+
+    # Prefer 30m LANDFIRE fuel model for burnability check
+    fuel_30m_dir = RAW_DATA_DIR / "landfire"
+    fuel_30m_files = list(fuel_30m_dir.glob("*FBFM40*.tif")) if fuel_30m_dir.exists() else []
+
+    if fuel_30m_files:
+        with rasterio.open(fuel_30m_files[0]) as src:
+            fuel = src.read(1)
+            transform = src.transform
+            fuel_res = abs(src.transform[0])
+        logger.info(f"Burnability check: 30m LANDFIRE fuel model ({fuel_30m_files[0].name})")
+    else:
+        with rasterio.open(landscape_path) as src:
+            fuel = src.read(4)
+            transform = src.transform
+            fuel_res = abs(src.transform[0])
+        logger.info(f"Burnability check: {fuel_res:.0f}m landscape fuel band")
+
+    # Match WFIGS ignition points to perimeters if available
+    if wfigs_ignitions is not None and len(wfigs_ignitions) > 0:
+        from src.data_acquisition.fire_history import match_ignitions_to_perimeters
+        fires_gdf = match_ignitions_to_perimeters(fires_gdf, wfigs_ignitions)
+    else:
+        fires_gdf = fires_gdf.copy()
+        fires_gdf["ignition_x"] = fires_gdf.geometry.centroid.x
+        fires_gdf["ignition_y"] = fires_gdf.geometry.centroid.y
+        fires_gdf["ignition_source"] = "centroid"
 
     def is_burnable(x, y):
         """Check if location has burnable fuel (codes 101-204)."""
@@ -81,29 +109,50 @@ def extract_ignition_points(fires_gdf, landscape_path):
             pass
         return False
 
-    def find_burnable_point(geometry, max_attempts=50):
-        """Find a burnable point within the geometry."""
-        centroid = geometry.centroid
-        if is_burnable(centroid.x, centroid.y):
-            return (centroid.x, centroid.y)
+    def find_nearest_burnable(cx, cy, geometry, max_radius=5000, step=30):
+        """
+        Find the nearest burnable point to (cx, cy) within the fire perimeter.
 
-        minx, miny, maxx, maxy = geometry.bounds
-        for _ in range(max_attempts):
-            x = np.random.uniform(minx, maxx)
-            y = np.random.uniform(miny, maxy)
-            from shapely.geometry import Point
-            if geometry.contains(Point(x, y)) and is_burnable(x, y):
-                return (x, y)
+        Searches in expanding rings from the ignition point at fuel raster
+        resolution. Returns the closest burnable point, or None.
+        """
+        if geometry.contains(Point(cx, cy)) and is_burnable(cx, cy):
+            return (cx, cy)
+
+        for radius in np.arange(step, max_radius + step, step):
+            n_samples = max(8, int(2 * np.pi * radius / step))
+            angles = np.linspace(0, 2 * np.pi, n_samples, endpoint=False)
+            np.random.shuffle(angles)
+
+            best = None
+            best_dist = float("inf")
+            for angle in angles:
+                px = cx + radius * np.cos(angle)
+                py = cy + radius * np.sin(angle)
+                if geometry.contains(Point(px, py)) and is_burnable(px, py):
+                    dist = (px - cx) ** 2 + (py - cy) ** 2
+                    if dist < best_dist:
+                        best = (px, py)
+                        best_dist = dist
+            if best is not None:
+                return best
+
         return None
 
     ignition_points = []
     fire_ids = []
 
     for idx, row in fires_gdf.iterrows():
-        point = find_burnable_point(row.geometry)
-        if point is not None:
-            ignition_points.append(point)
+        x, y = float(row["ignition_x"]), float(row["ignition_y"])
+
+        if is_burnable(x, y):
+            ignition_points.append((x, y))
             fire_ids.append(idx)
+        else:
+            point = find_nearest_burnable(x, y, row.geometry)
+            if point is not None:
+                ignition_points.append(point)
+                fire_ids.append(idx)
 
     return ignition_points, fire_ids
 
@@ -200,8 +249,17 @@ def run_tile_simulation(
                 dst.write(np.zeros((src.height, src.width), dtype='float32'), 1)
         return
 
-    # Extract ignition points
-    ignition_points, fire_ids = extract_ignition_points(fires, landscape_path)
+    # Load WFIGS ignition points if available
+    wfigs_ignitions = None
+    wfigs_path = RAW_DATA_DIR / "fire_history" / "ignition_points.parquet"
+    if wfigs_path.exists():
+        wfigs_ignitions = gpd.read_parquet(wfigs_path)
+        logger.info(f"Loaded {len(wfigs_ignitions)} WFIGS ignition points")
+
+    # Extract ignition points (WFIGS point-of-origin where available)
+    ignition_points, fire_ids = extract_ignition_points(
+        fires, landscape_path, wfigs_ignitions=wfigs_ignitions
+    )
     logger.info(f"Extracted {len(ignition_points)} burnable ignition points")
 
     if len(ignition_points) == 0:
@@ -253,13 +311,43 @@ def run_tile_simulation(
         if pct % 10 == 0:
             logger.info(f"Progress: {pct}%")
 
-    result = engine.run_conditional(
-        ignition_points=ignition_points,
-        n_weather_samples=weather_samples,
-        progress_callback=progress_callback,
-    )
+    # Try to load parcels for per-ignition mode
+    parcels_path = PROCESSED_DATA_DIR / "tiles" / f"tile_{tile_id_str}_parcels.parquet"
+    if not parcels_path.exists():
+        # Fall back to county-level parcels
+        parcels_path = RAW_DATA_DIR / "parcels" / "parcels.parquet"
 
-    # Save output
+    parcels = None
+    if parcels_path.exists():
+        parcels = gpd.read_parquet(parcels_path)
+        with rasterio.open(landscape_path) as src:
+            raster_crs = src.crs
+        if parcels.crs != raster_crs:
+            parcels = parcels.to_crs(raster_crs)
+        logger.info(f"Loaded {len(parcels)} parcels for per-ignition aggregation")
+
+    if parcels is not None:
+        per_ignition_result = engine.run_per_ignition(
+            ignition_points=ignition_points,
+            ignition_ids=fire_ids,
+            parcels_gdf=parcels,
+            n_weather_samples=weather_samples,
+            progress_callback=progress_callback,
+        )
+
+        # Save per-ignition outputs alongside the tile raster
+        per_ignition_output_dir = output_path.parent / f"tile_{tile_id_str}_per_ignition"
+        per_ignition_result.save(per_ignition_output_dir)
+
+        result = per_ignition_result.aggregate_result
+    else:
+        result = engine.run(
+            ignition_points=ignition_points,
+            n_weather_samples=weather_samples,
+            progress_callback=progress_callback,
+        )
+
+    # Save aggregate raster output
     result.save(output_path)
 
     # Log summary
@@ -272,6 +360,8 @@ def run_tile_simulation(
     logger.info(f"Max burn probability: {burn_prob.max():.6f}")
     logger.info(f"Cells with P > 0.01: {(burn_prob > 0.01).sum():,}")
     logger.info(f"Output saved: {output_path}")
+    if parcels is not None:
+        logger.info(f"Per-ignition results: {per_ignition_output_dir}")
 
 
 def main():

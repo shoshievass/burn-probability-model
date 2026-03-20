@@ -1,9 +1,17 @@
-"""Monte Carlo integration module for burn probability estimation."""
+"""Monte Carlo integration module for conditional burn probability estimation.
+
+Provides per-ignition Monte Carlo simulation with in-memory parcel aggregation.
+For each realized ignition event, integrates over historical weather to compute
+P(each nearby parcel burns), stored as sparse (ignition_id, parcel_id, burn_probability) rows.
+"""
 
 from .monte_carlo import (
     MonteCarloEngine,
-    run_monte_carlo_simulation,
-    run_parallel_monte_carlo,
+    MonteCarloConfig,
+    MonteCarloResult,
+    PerIgnitionResult,
+    calibrate_predictions,
+    compute_calibration_factor,
 )
 from .weather_scenarios import (
     WeatherScenarioGenerator,
@@ -11,15 +19,20 @@ from .weather_scenarios import (
 )
 from .parcel_aggregation import (
     aggregate_to_parcels,
+    aggregate_to_parcels_inmemory,
     compute_parcel_statistics,
 )
 
 __all__ = [
     "MonteCarloEngine",
-    "run_monte_carlo_simulation",
-    "run_parallel_monte_carlo",
+    "MonteCarloConfig",
+    "MonteCarloResult",
+    "PerIgnitionResult",
+    "calibrate_predictions",
+    "compute_calibration_factor",
     "WeatherScenarioGenerator",
     "generate_fire_season_scenarios",
     "aggregate_to_parcels",
+    "aggregate_to_parcels_inmemory",
     "compute_parcel_statistics",
 ]

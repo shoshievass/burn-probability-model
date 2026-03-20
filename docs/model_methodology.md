@@ -106,10 +106,29 @@ For each fire, the database records:
 
 **How we use fire perimeter data:**
 
-We extract the **centroid** (center point) of each fire perimeter as a proxy for the ignition location. While the actual ignition point may differ from the centroid, this approach:
-1. Ensures the ignition is within the area that actually burned
-2. Places ignitions in representative fuel types
-3. Is consistent across all fires (no bias toward fires with known ignition points)
+Fire perimeters define which fires to simulate and provide the polygon boundary for validation. The actual ignition coordinates come from the **NIFC WFIGS Incident Locations** service (see below).
+
+### 1.2b Fire Ignition Points: NIFC WFIGS
+
+**Source:** NIFC Wildland Fire Incident Locations (WFIGS)
+
+**URL:** https://data-nifc.opendata.arcgis.com/datasets/nifc::wildland-fire-incident-locations/about
+
+**What is WFIGS?**
+
+The Wildland Fire Incident Geospatial Information System (WFIGS) is the national repository for wildland fire incident data. It provides actual **point-of-origin** coordinates reported during incident management — not perimeter centroids.
+
+**How we match ignition points to fires:**
+
+1. **IrwinID match** — WFIGS records include an `IrwinID` that directly matches the `IRWINID` field in FRAP perimeters (available for fires from ~2022 onward)
+2. **Name + year match** — For older fires, we match on normalized fire name and discovery year
+3. **Centroid fallback** — Unmatched perimeters fall back to their polygon centroid
+
+**Burnability validation:**
+
+All ignition coordinates are checked against the **30m native LANDFIRE FBFM40** fuel model raster (not the resampled 270m landscape). If the ignition lands in non-burnable fuel (water, urban, barren), an expanding-ring search finds the nearest burnable cell within the fire perimeter, prioritizing proximity to the original ignition point.
+
+**Coverage:** ~103,000 California records, substantive coverage from 2014 to present. For the 2015–2022 study period, most fires have WFIGS point-of-origin data.
 
 **Fires in our analysis:**
 
@@ -128,33 +147,25 @@ To validate the model, we randomly split fires *within each year*:
 
 This within-year split is important because fire behavior varies by year (drought years vs. wet years). By holding out fires from the same years, we ensure fair validation.
 
-### 1.3 Weather Conditions: Simulated
+### 1.3 Weather Conditions: Empirical Sampling from GridMET
 
-**Current Implementation:**
+**Primary Implementation (Empirical Mode):**
 
-For each simulation, we randomly sample weather conditions:
+Weather scenarios are sampled from the **GridMET** historical meteorological dataset (4 km daily, 2010–2024). For each simulation, a random fire season day (June–October) is selected and the corresponding weather conditions are drawn:
 
-| Parameter | Distribution | Range |
-|-----------|--------------|-------|
-| Wind Speed | Uniform | 5-25 mph |
-| Wind Direction | Uniform | 0-360 degrees |
+| Parameter | Source | Description |
+|-----------|--------|-------------|
+| Max/Min Temperature | GridMET tmmx/tmmn | Daily extremes, converted to Fahrenheit |
+| Min/Max Relative Humidity | GridMET rmin/rmax | Surface humidity |
+| Wind Speed | GridMET vs | Daily mean, converted to mph |
+| Wind Direction | GridMET derived | Computed from wind components |
+| Energy Release Component | GridMET erc | Composite fire weather index |
 
-**Extreme Weather (15% of simulations):**
+This preserves the natural correlations between variables (e.g., high winds coincide with low humidity during Santa Ana events) and samples extreme events at their historical frequency.
 
-To capture the conditions during major fires (Diablo winds, Red Flag events), 15% of simulations use elevated wind speeds (20-40 mph). This reflects the observation that the largest, most destructive fires occur during extreme weather events.
+**Fallback Mode (Default Scenarios):**
 
-**Limitations and Future Improvements:**
-
-The current weather sampling is simplified. In reality, weather conditions are:
-- **Spatially correlated:** Wind patterns are regional, not random per cell
-- **Temporally correlated:** Conditions persist for hours to days
-- **Seasonally varying:** Fire season (June-November) has different weather than winter
-- **Historically grounded:** Past observations should inform the distribution
-
-Future versions could sample from historical weather data (e.g., GridMET) to capture realistic weather distributions, including:
-- Diurnal patterns (wind peaks in afternoon)
-- Seasonal patterns (dry summers, wet winters)
-- Extreme event frequency (Red Flag Warning days)
+When GridMET data is not available, the model uses hardcoded weather scenarios: 85% normal conditions (wind 5–25 mph) and 15% extreme conditions (wind 20–40 mph, low humidity). This mode is not recommended for production use.
 
 ### 1.4 Parcel Boundaries: OpenStreetMap
 
@@ -194,65 +205,58 @@ Monte Carlo simulation is a computational technique that uses repeated random sa
 Here is exactly what the model does, step by step:
 
 ```
-ALGORITHM: Conditional Monte Carlo Burn Probability
+ALGORITHM: Per-Ignition Conditional Monte Carlo Burn Probability
 
 INPUT:
-  - 42 ignition points (from holdout fire perimeters)
-  - Landscape raster (fuel, slope, aspect, canopy)
-  - Weather sampling parameters
+  - K ignition points (WFIGS point-of-origin, matched to fire perimeters)
+  - Landscape raster (fuel, slope, aspect, canopy) at 270m
+  - 30m LANDFIRE FBFM40 raster (for burnability check)
+  - GridMET historical weather (2010-2024)
+  - Parcel polygons (optional)
 
 OUTPUT:
-  - Burn probability for each 270m grid cell
+  - Sparse table: (ignition_id, parcel_id, burn_probability)
+  - Per-ignition summary: (ignition_id, mean_cells_burned, parcels_affected)
+  - Aggregate burn probability raster (backward compatible)
 
-STEP 1: Initialize
-  - Create a grid matching the landscape (475 rows × 466 columns)
-  - Set burn_count[i,j] = 0 for every cell
+STEP 1: Validate ignition points
+  For each ignition:
+    - Check burnability at 30m LANDFIRE resolution (fuel codes 101-204)
+    - If not burnable: search expanding rings (30m steps, up to 5km)
+      from the original point to find nearest burnable cell
+    - If still not burnable: skip ignition
 
-STEP 2: Loop over each ignition point
-  For ignition = 1 to 42:
+STEP 2: Per-ignition simulation loop
+  For ignition i = 1 to K:
 
-    STEP 2a: Convert coordinates
-      - The ignition point is stored as (x, y) in California Albers projection
-      - Convert to grid indices (row, column) using the raster transform
-      - Check that the ignition falls on a burnable fuel type (codes 101-204)
-      - If not burnable, skip this ignition
+    STEP 2a: Fresh per-ignition accumulator
+      - ignition_burn_counts = zeros(nrows, ncols)
 
-    STEP 2b: Loop over weather samples
-      For weather_sample = 1 to 20:
+    STEP 2b: Weather sampling loop
+      For weather_sample = 1 to N:
+        - Sample a random fire season day from GridMET (June-October)
+        - Extract: wind_speed, wind_direction, temp, RH, ERC
 
-        STEP 2b-i: Sample weather
-          - If weather_sample ≤ 3 (15% of 20):
-              wind_speed = random(20, 40) mph  [Extreme]
-          - Else:
-              wind_speed = random(5, 25) mph   [Normal]
-          - wind_direction = random(0, 360) degrees
+        - Simulate fire spread (Rothermel cellular automaton, 8 hours)
+        - ignition_burn_counts += burned_mask
 
-        STEP 2b-ii: Simulate fire spread
-          - Start fire at ignition cell
-          - For each 5-minute timestep (96 timesteps = 8 hours):
-              - For each actively burning cell:
-                  - For each of 8 neighboring cells:
-                      - Skip if already burned or non-burnable
-                      - Calculate spread rate using Rothermel model
-                      - Calculate probability of spread in this timestep
-                      - Randomly decide if fire spreads (coin flip weighted by probability)
-                      - If spread: mark neighbor as burned
-          - Record which cells burned in this simulation
+    STEP 2c: Compute per-ignition burn probability
+      - burn_prob = ignition_burn_counts / N
 
-        STEP 2b-iii: Accumulate counts
-          - For each cell that burned:
-              burn_count[row, col] += 1
+    STEP 2d: Aggregate to parcels (in-memory)
+      - Find bounding box of non-zero burn probability cells
+      - Pre-filter parcels to this bounding box (~hundreds, not ~464k)
+      - Run zonal_stats(filtered_parcels, burn_prob, stats=["mean"])
+      - Store sparse rows: (ignition_i, parcel_id, probability)
 
-STEP 3: Calculate probabilities
-  - total_simulations = 42 ignitions × 20 weather samples = 840
-  - For each cell:
-      burn_probability[row, col] = burn_count[row, col] / 840
+    STEP 2e: Accumulate into aggregate
+      - aggregate_burn_counts += ignition_burn_counts
+      - Release ignition_burn_counts (only 1 full grid alive at a time)
 
-STEP 4: Aggregate to parcels
-  - For each parcel:
-      - Find all grid cells that intersect the parcel
-      - parcel.burn_prob_mean = average of cell probabilities
-      - parcel.burn_prob_max = maximum of cell probabilities
+STEP 3: Outputs
+  - Per-ignition parcel table: parcel_burn_probs_per_ignition.parquet
+  - Aggregate raster: burn_counts / (K × N) → burn_probability.tif
+  - Ignition summary: ignition_summary.parquet
 ```
 
 ### 2.3 The Fire Spread Model (Rothermel Equations)
@@ -454,11 +458,31 @@ Beyond statistics, we can visually compare the burn probability map to actual fi
 
 ### 4.3 Output Files
 
+**Per-ignition outputs (primary):**
+
+| File | Description |
+|------|-------------|
+| `parcel_burn_probs_per_ignition.parquet` | Sparse table: (ignition_id, parcel_id, burn_probability) |
+| `ignition_summary.parquet` | Per-ignition stats: mean cells burned, parcels affected |
+| `burn_probability_aggregate.tif` | Combined raster across all ignitions |
+
+**Aggregate outputs (secondary):**
+
 | File | Description |
 |------|-------------|
 | `burn_probability_conditional.tif` | GeoTIFF raster of burn probability (0-1 scale) |
 | `parcels_burn_probability_conditional.parquet` | Parcel polygons with burn probability attributes |
 | `parcels_summary_conditional.csv` | CSV with parcel ID and burn probability (no geometry) |
+
+**Top-fires workflow (statewide):**
+
+| File | Description |
+|------|-------------|
+| `top_fires_manifest.parquet` | Manifest of selected fires with ignition coordinates |
+| `top_fires/fire_NNNN/` | Per-fire output directories |
+| `top_fires/merged/parcel_burn_probs_all_fires.parquet` | Combined sparse table across all fires |
+| `top_fires/merged/parcel_risk_summary.parquet` | Per-parcel risk aggregation |
+| `top_fires/merged/fire_results_enriched.csv` | Fire summary with name/year/acreage |
 
 ---
 
@@ -472,7 +496,6 @@ Beyond statistics, we can visually compare the burn probability map to actual fi
 | **Spotting** | Embers can start fires miles ahead | Under-predicts extreme fire spread |
 | **Suppression** | Firefighting contains fires | Over-predicts burn extent |
 | **Time-varying weather** | Wind changes during fires | Simplifies spread patterns |
-| **Historical weather** | We sample uniformly, not from real distributions | May not capture rare extremes |
 | **Fire duration** | We simulate 8 hours; fires burn for days | Under-predicts large fire sizes |
 
 ### 5.2 Appropriate Use Cases
@@ -492,12 +515,9 @@ Beyond statistics, we can visually compare the burn probability map to actual fi
 ### 5.3 Recommendations for Improvement
 
 1. **Longer simulations:** Increase from 8 to 24-72 hours
-2. **More weather samples:** Increase from 20 to 100-1000 per ignition
-3. **Historical weather:** Sample from GridMET archive instead of uniform distribution
-4. **Fuel moisture:** Incorporate Energy Release Component (ERC) or 100-hour fuel moisture
-5. **Spotting model:** Add probabilistic ember transport for extreme wind events
-6. **Ignition model:** Develop P(ignition) model for unconditional burn probability
-
+2. **More weather samples:** Increase from 100 to 500-1000 per ignition
+3. **Fuel moisture:** Incorporate Energy Release Component (ERC) or 100-hour fuel moisture
+4. **Spotting model:** Add probabilistic ember transport for extreme wind events
 ---
 
 ## Appendix A: Glossary
@@ -528,28 +548,44 @@ Beyond statistics, we can visually compare the burn probability map to actual fi
 
 ## Appendix C: Reproduction
 
-To reproduce this analysis:
+**County-level analysis (Sonoma pilot):**
 
 ```bash
 # Run conditional Monte Carlo with holdout fires
-python scripts/run_conditional_monte_carlo.py \
+python scripts/run_simulation.py \
     --county Sonoma \
     --start-year 2015 \
     --end-year 2022 \
-    --weather-samples 20
+    --weather-samples 100
 
 # Output files will be in:
 # data/output/conditional_mc/sonoma/2015-2022/
 ```
 
+**Statewide top-fires analysis:**
+
+```bash
+# 1. Prepare manifest (downloads fire perimeters + WFIGS ignition points)
+python scripts/prepare_top_fires.py --download --n-fires 300
+
+# 2. Run simulations locally (parallel)
+python scripts/run_top_fires.py \
+    --landscape data/processed/landscape.tif \
+    --parcels data/raw/parcels/parcels.parquet \
+    --workers 4
+
+# 3. Merge results
+python scripts/merge_top_fire_results.py
+
+# Per-fire outputs: data/output/top_fires/fire_NNNN/
+# Merged outputs: data/output/top_fires/merged/
+```
+
 **Software Requirements:**
 - Python 3.9+
-- geopandas, rasterio, numpy, scikit-learn
-- ~10 GB RAM
-- ~15 minutes runtime
+- geopandas, rasterio, rasterstats, numpy, xarray, scikit-learn
+- ~10 GB RAM (county) / ~16 GB RAM (statewide)
 
 ---
 
-*Document generated: February 2024*
-*Model version: Conditional Monte Carlo v1.0*
-*Contact: [your email]*
+*Model version: Conditional Monte Carlo v2.0 (per-ignition architecture)*

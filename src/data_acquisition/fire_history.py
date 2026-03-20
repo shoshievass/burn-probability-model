@@ -24,13 +24,7 @@ FIRE_PERIMETERS_QUERY_URL = (
 
 IGNITION_POINTS_URL = (
     "https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/"
-    "WFIGS_Interagency_Perimeters/FeatureServer/0/query"
-)
-
-# Alternative NIFC ignition points
-NIFC_IGNITION_URL = (
-    "https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/"
-    "Historic_GeoMAC_Perimeters_All/FeatureServer/0/query"
+    "WFIGS_Incident_Locations/FeatureServer/0/query"
 )
 
 
@@ -168,7 +162,10 @@ def download_ignition_points(
     state: str = "CA",
 ) -> gpd.GeoDataFrame:
     """
-    Download fire ignition points from NIFC WFIGS.
+    Download fire ignition point-of-origin from NIFC WFIGS Incident Locations.
+
+    The WFIGS Incident Locations service provides actual point-of-origin
+    coordinates for wildland fire incidents, not perimeter centroids.
 
     Parameters
     ----------
@@ -184,17 +181,17 @@ def download_ignition_points(
     Returns
     -------
     GeoDataFrame
-        Point locations of fire ignitions
+        Point-of-origin locations for wildfire incidents
     """
     output_dir = output_dir or RAW_DATA_DIR / "fire_history"
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Downloading ignition points from NIFC WFIGS...")
+    logger.info("Downloading ignition points from NIFC WFIGS Incident Locations...")
 
-    # Use the fire perimeters centroid as proxy for ignition if direct points unavailable
-    # WFIGS provides perimeters, we extract centroids for ignition locations
-
-    where_clauses = [f"POOState = '{state}'"]
+    where_clauses = [
+        f"POOState = 'US-{state}'",
+        "IncidentTypeCategory = 'WF'",
+    ]
 
     if years:
         where_clauses.append(
@@ -202,9 +199,18 @@ def download_ignition_points(
             f"FireDiscoveryDateTime <= DATE '{years[1]}-12-31'"
         )
 
+    out_fields = ",".join([
+        "IrwinID", "IncidentName", "FireDiscoveryDateTime",
+        "FinalAcres", "DiscoveryAcres",
+        "InitialLatitude", "InitialLongitude",
+        "POOState", "POOCounty",
+        "FireCause", "FireCauseGeneral",
+        "IncidentTypeCategory",
+    ])
+
     params = {
         "where": " AND ".join(where_clauses),
-        "outFields": "*",
+        "outFields": out_fields,
         "returnGeometry": "true",
         "f": "geojson",
         "outSR": "4326",
@@ -221,7 +227,6 @@ def download_ignition_points(
     offset = 0
     chunk_size = 2000
 
-    # Try primary source first
     url = IGNITION_POINTS_URL
 
     while True:
@@ -233,8 +238,7 @@ def download_ignition_points(
             response.raise_for_status()
             data = response.json()
         except requests.RequestException as e:
-            logger.warning(f"Primary source failed: {e}, trying alternative...")
-            # Fall back to extracting from perimeters
+            logger.warning(f"WFIGS Incident Locations download failed: {e}")
             break
 
         features = data.get("features", [])
@@ -250,9 +254,20 @@ def download_ignition_points(
 
     if all_features:
         gdf = gpd.GeoDataFrame.from_features(all_features, crs="EPSG:4326")
+        gdf.columns = [c.lower() for c in gdf.columns]
+
+        # Derive fire_year from discovery datetime
+        if "firediscoverydatetime" in gdf.columns:
+            import pandas as pd
+            dt = pd.to_datetime(gdf["firediscoverydatetime"], unit="ms", errors="coerce")
+            gdf["fire_year"] = dt.dt.year
+
+        logger.info(f"Downloaded {len(gdf)} WFIGS ignition points")
     else:
         # Fall back: use perimeter centroids
-        logger.info("Using fire perimeter centroids as ignition points...")
+        logger.warning(
+            "WFIGS download returned no results — falling back to perimeter centroids"
+        )
         perimeters = download_fire_perimeters(
             output_dir=output_dir, years=years, bounds=bounds
         )
@@ -262,9 +277,7 @@ def download_ignition_points(
         gdf = perimeters.copy()
         gdf["geometry"] = gdf.geometry.centroid
         gdf = gdf.to_crs("EPSG:4326")
-
-    # Clean up column names
-    gdf.columns = [c.lower() for c in gdf.columns]
+        gdf.columns = [c.lower() for c in gdf.columns]
 
     # Convert to California Albers
     gdf = gdf.to_crs("EPSG:3310")
@@ -319,3 +332,134 @@ def load_ignition_points(path: Optional[Path] = None) -> gpd.GeoDataFrame:
     if not path.exists():
         raise FileNotFoundError(f"Ignition points not found at {path}")
     return gpd.read_parquet(path)
+
+
+def match_ignitions_to_perimeters(
+    fire_perimeters: gpd.GeoDataFrame,
+    wfigs_ignitions: gpd.GeoDataFrame,
+) -> gpd.GeoDataFrame:
+    """
+    Match WFIGS ignition point-of-origin data to fire perimeters.
+
+    Uses IrwinID matching first, then name+year matching for older fires.
+    Adds 'ignition_x', 'ignition_y', and 'ignition_source' columns.
+    Unmatched perimeters get centroid coordinates as fallback.
+
+    Parameters
+    ----------
+    fire_perimeters : GeoDataFrame
+        Fire perimeter polygons (FRAP). Must have geometry column.
+    wfigs_ignitions : GeoDataFrame
+        WFIGS ignition point-of-origin data.
+
+    Returns
+    -------
+    GeoDataFrame
+        fire_perimeters with added ignition coordinate columns
+    """
+    # Ensure same CRS
+    if wfigs_ignitions.crs != fire_perimeters.crs:
+        wfigs_ignitions = wfigs_ignitions.to_crs(fire_perimeters.crs)
+
+    result = fire_perimeters.copy()
+    result["ignition_x"] = None
+    result["ignition_y"] = None
+    result["ignition_source"] = "centroid"
+
+    matched = set()
+
+    # Strategy 1: Match by IrwinID
+    perim_irwin_col = None
+    for col in ["irwinid", "IRWINID"]:
+        if col in result.columns:
+            perim_irwin_col = col
+            break
+
+    ign_irwin_col = None
+    for col in ["irwinid", "IrwinID"]:
+        if col in wfigs_ignitions.columns:
+            ign_irwin_col = col
+            break
+
+    if perim_irwin_col and ign_irwin_col:
+        ign_lookup = {}
+        for _, row in wfigs_ignitions.iterrows():
+            iid = row[ign_irwin_col]
+            if iid and str(iid).strip():
+                ign_lookup[str(iid).strip().lower()] = row.geometry
+
+        for idx, row in result.iterrows():
+            iid = row[perim_irwin_col]
+            if iid and str(iid).strip():
+                key = str(iid).strip().lower()
+                if key in ign_lookup:
+                    pt = ign_lookup[key]
+                    result.at[idx, "ignition_x"] = pt.x
+                    result.at[idx, "ignition_y"] = pt.y
+                    result.at[idx, "ignition_source"] = "wfigs_irwinid"
+                    matched.add(idx)
+
+    if matched:
+        logger.info(f"Matched {len(matched)} fires by IrwinID")
+
+    # Strategy 2: Name + year matching for unmatched perimeters
+    unmatched_idx = result.index.difference(matched)
+    if len(unmatched_idx) > 0:
+        # Detect column names
+        perim_name_col = next(
+            (c for c in ["fire_name", "FIRE_NAME"] if c in result.columns), None
+        )
+        perim_year_col = next(
+            (c for c in ["year_", "YEAR_", "year"] if c in result.columns), None
+        )
+        ign_name_col = next(
+            (c for c in ["incidentname", "IncidentName"] if c in wfigs_ignitions.columns),
+            None,
+        )
+        ign_year_col = next(
+            (c for c in ["fire_year"] if c in wfigs_ignitions.columns), None
+        )
+
+        if perim_name_col and perim_year_col and ign_name_col and ign_year_col:
+            # Build lookup: (normalized_name, year) -> geometry
+            name_year_lookup = {}
+            for _, row in wfigs_ignitions.iterrows():
+                name = row[ign_name_col]
+                yr = row[ign_year_col]
+                if name and yr:
+                    key = (str(name).strip().upper(), int(yr))
+                    name_year_lookup[key] = row.geometry
+
+            name_matched = 0
+            for idx in unmatched_idx:
+                row = result.loc[idx]
+                name = row[perim_name_col]
+                yr = row[perim_year_col]
+                if name and yr:
+                    key = (str(name).strip().upper(), int(yr))
+                    if key in name_year_lookup:
+                        pt = name_year_lookup[key]
+                        result.at[idx, "ignition_x"] = pt.x
+                        result.at[idx, "ignition_y"] = pt.y
+                        result.at[idx, "ignition_source"] = "wfigs_name_year"
+                        matched.add(idx)
+                        name_matched += 1
+
+            if name_matched:
+                logger.info(f"Matched {name_matched} fires by name+year")
+
+    # Fallback: centroid for any still unmatched
+    still_unmatched = result.index.difference(matched)
+    for idx in still_unmatched:
+        centroid = result.loc[idx, "geometry"].centroid
+        result.at[idx, "ignition_x"] = centroid.x
+        result.at[idx, "ignition_y"] = centroid.y
+
+    n_wfigs = (result["ignition_source"] != "centroid").sum()
+    n_centroid = (result["ignition_source"] == "centroid").sum()
+    logger.info(
+        f"Ignition sources: {n_wfigs} WFIGS point-of-origin, "
+        f"{n_centroid} centroid fallback"
+    )
+
+    return result

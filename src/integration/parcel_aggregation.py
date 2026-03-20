@@ -85,6 +85,85 @@ def aggregate_to_parcels(
     return result
 
 
+def aggregate_to_parcels_inmemory(
+    burn_probability: np.ndarray,
+    affine_transform,
+    parcels_gdf: gpd.GeoDataFrame,
+    min_prob: float = 0.0,
+) -> pd.Series:
+    """
+    Aggregate a burn probability array to parcels using in-memory zonal stats.
+
+    Pre-filters parcels to the bounding box of non-zero cells for performance.
+
+    Parameters
+    ----------
+    burn_probability : ndarray
+        2D burn probability array (values 0-1)
+    affine_transform : affine.Affine
+        Raster transform mapping pixel coords to CRS coords
+    parcels_gdf : GeoDataFrame
+        Parcel polygons (must already be in raster CRS)
+    min_prob : float
+        Minimum probability threshold; parcels below this are excluded
+
+    Returns
+    -------
+    pd.Series
+        Mean burn probability per parcel, indexed by parcel GeoDataFrame index.
+        Only parcels with mean > min_prob are included (sparse).
+    """
+    from rasterstats import zonal_stats
+    from shapely.geometry import box
+
+    # Find bounding box of burned area (non-zero cells)
+    nonzero = np.nonzero(burn_probability)
+    if len(nonzero[0]) == 0:
+        return pd.Series(dtype=np.float64)
+
+    row_min, row_max = nonzero[0].min(), nonzero[0].max()
+    col_min, col_max = nonzero[1].min(), nonzero[1].max()
+
+    # Convert pixel bounds to CRS coordinates
+    # Top-left of top-left pixel
+    x_min = affine_transform.c + col_min * affine_transform.a
+    x_max = affine_transform.c + (col_max + 1) * affine_transform.a
+    y_max = affine_transform.f + row_min * affine_transform.e
+    y_min = affine_transform.f + (row_max + 1) * affine_transform.e
+
+    # Ensure min < max (transform.e is negative)
+    if x_min > x_max:
+        x_min, x_max = x_max, x_min
+    if y_min > y_max:
+        y_min, y_max = y_max, y_min
+
+    burned_bbox = box(x_min, y_min, x_max, y_max)
+
+    # Pre-filter parcels to burned bounding box
+    candidates = parcels_gdf[parcels_gdf.geometry.intersects(burned_bbox)]
+    if len(candidates) == 0:
+        return pd.Series(dtype=np.float64)
+
+    # Run zonal stats on filtered parcels
+    stats = zonal_stats(
+        candidates,
+        burn_probability,
+        affine=affine_transform,
+        stats=["mean"],
+        all_touched=True,
+        nodata=-9999,
+    )
+
+    means = pd.Series(
+        [s["mean"] if s["mean"] is not None else 0.0 for s in stats],
+        index=candidates.index,
+        dtype=np.float64,
+    )
+
+    # Filter to non-trivial probabilities
+    return means[means > min_prob]
+
+
 def compute_parcel_statistics(
     parcels_gdf: gpd.GeoDataFrame,
     raster_paths: Dict[str, Path],

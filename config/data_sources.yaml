@@ -17,15 +17,16 @@ fire_history:
       - CAUSE
       - FIRE_NAME
 
-  # NIFC Fire Ignition Points
+  # NIFC Fire Ignition Points (actual point-of-origin, not perimeter centroids)
   ignition_points:
     name: "Wildland Fire Incident Locations"
     source: "NIFC WFIGS"
-    url: "https://data-nifc.opendata.arcgis.com/datasets/nifc::wfigs-wildland-fire-locations-full-history/about"
-    api_url: "https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Interagency_Perimeters_Current/FeatureServer/0"
+    url: "https://data-nifc.opendata.arcgis.com/datasets/nifc::wildland-fire-incident-locations/about"
+    api_url: "https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Incident_Locations/FeatureServer/0"
     format: "geojson"
     crs: "EPSG:4326"
-    state_filter: "CA"
+    state_filter: "US-CA"
+    coverage: "2014-present (sparse before 2014)"
 
 weather:
   # GridMET - Historical weather for training

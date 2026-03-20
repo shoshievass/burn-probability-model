@@ -232,6 +232,7 @@ sbatch cluster/jobs/01_download_data.slurm
 This downloads:
 - LANDFIRE fuel model, canopy, topography (30m, ~30 GB)
 - CAL FIRE fire perimeters (~500 MB)
+- NIFC WFIGS ignition point-of-origin data (~200 MB)
 - Building footprints from OSM (~5 GB)
 
 #### 1.2 Monitor Download Progress
@@ -256,6 +257,7 @@ Expected output:
 ✓ LANDFIRE canopy: 12.3 GB
 ✓ LANDFIRE topography: 8.1 GB
 ✓ Fire perimeters: 487 MB (22,810 fires)
+✓ WFIGS ignition points: 183 MB (103,348 CA records)
 ✓ Building footprints: 4.8 GB (14.2M buildings)
 All downloads complete.
 ```
@@ -276,6 +278,7 @@ This step:
 3. Generates 56 tile boundaries (100km × 100km with 10km buffer)
 4. Clips fire perimeters to each tile
 5. Splits fires into 70% train / 30% holdout
+6. Matches WFIGS ignition points to fire perimeters (by IrwinID / name+year)
 
 #### 2.2 Verify Preprocessing
 
@@ -288,7 +291,7 @@ Expected output:
 ✓ Landscape raster: 15,234 × 8,891 pixels (30m)
 ✓ Tile definitions: 56 tiles
 ✓ Fire perimeters split: 2,269 train, 947 holdout
-✓ Ignition points extracted: 947 burnable locations
+✓ Ignition points: 892 from WFIGS, 55 centroid fallback
 Ready for simulation.
 ```
 
@@ -417,7 +420,12 @@ firefox data/output/validation/validation_report.html
 | `scripts/download_buildings.py` | Download OSM buildings |
 | `scripts/create_landscape.py` | Build 6-band landscape raster |
 | `scripts/create_tiles.py` | Generate tile boundaries |
-| `scripts/run_tile_simulation.py` | Run MC for single tile |
+| `scripts/run_tile_simulation.py` | Run MC for single tile (per-ignition when parcels available) |
+| `scripts/run_simulation.py` | County-level simulation with per-ignition parcel aggregation |
+| `scripts/prepare_top_fires.py` | Select top N fires, match WFIGS ignitions, build manifest |
+| `scripts/run_single_fire.py` | Run simulation for one fire from manifest |
+| `scripts/run_top_fires.py` | Run all manifest fires locally (sequential or parallel) |
+| `scripts/merge_top_fire_results.py` | Combine per-fire results into statewide tables |
 | `scripts/merge_tiles.py` | Merge tile outputs |
 | `scripts/aggregate_parcels.py` | Aggregate to parcels |
 | `scripts/validate_statewide.py` | Compute validation metrics |
@@ -505,24 +513,37 @@ After successful completion:
 ```
 data/output/
 ├── merged/
-│   ├── burn_probability_california_30m.tif      # 2.3 GB - main output
+│   ├── burn_probability_california_30m.tif      # 2.3 GB - aggregate raster
 │   ├── burn_probability_california_30m.vrt      # Virtual raster (for quick viewing)
 │   └── metadata.json                            # Processing metadata
 ├── parcels/
-│   ├── california_parcels_burn_prob.parquet     # 45 GB - all parcels
+│   ├── california_parcels_burn_prob.parquet     # 45 GB - all parcels (aggregate)
 │   ├── california_parcels_summary.csv           # 1.2 GB - summary stats
 │   └── by_county/                               # County-level files
 │       ├── alameda_parcels.parquet
-│       ├── alpine_parcels.parquet
 │       └── ...
+├── top_fires/                                   # Per-fire outputs (top-N workflow)
+│   ├── fire_0000/
+│   │   ├── parcel_burn_probs_per_ignition.parquet  # (ignition, parcel, prob) rows
+│   │   ├── ignition_summary.parquet
+│   │   └── burn_probability_aggregate.tif
+│   ├── fire_0001/
+│   │   └── ...
+│   └── merged/
+│       ├── parcel_burn_probs_all_fires.parquet  # Combined sparse table
+│       ├── parcel_risk_summary.parquet          # Per-parcel aggregation
+│       ├── fire_results_enriched.csv            # Fire summary with metadata
+│       └── top_risk_parcels.csv                 # Highest-risk parcels
 ├── validation/
-│   ├── summary.txt                              # Quick stats
-│   ├── validation_report.html                   # Full report
-│   ├── calibration_plot.png                     # Calibration curve
-│   └── roc_curve.png                            # ROC curve
+│   ├── summary.txt
+│   ├── validation_report.html
+│   ├── calibration_plot.png
+│   └── roc_curve.png
 └── tiles/                                       # Intermediate tile outputs
-    ├── tile_001.tif
-    ├── tile_002.tif
+    ├── tile_001_burn_probability.tif
+    ├── tile_001_per_ignition/                   # Per-ignition data per tile
+    │   ├── parcel_burn_probs_per_ignition.parquet
+    │   └── ignition_summary.parquet
     └── ...
 ```
 
@@ -563,11 +584,34 @@ model:
   weather_samples: 20   # Instead of 100
 ```
 
+### Top-N Fires (Local or Cluster)
+
+To run the top 300 fires by acreage without the full tile pipeline:
+
+```bash
+# 1. Build manifest (downloads data if needed)
+python scripts/prepare_top_fires.py --download --n-fires 300
+
+# 2a. Run locally (parallel)
+python scripts/run_top_fires.py \
+    --landscape data/processed/landscape.tif \
+    --parcels data/raw/parcels/parcels.parquet \
+    --workers 4
+
+# 2b. Or run a single fire
+python scripts/run_single_fire.py --fire-index 0 \
+    --landscape data/processed/landscape.tif
+
+# 3. Merge results
+python scripts/merge_top_fire_results.py
+```
+
 ### Regional Runs
 
 To run a single county instead of statewide:
 ```bash
-python scripts/run_tile_simulation.py --county "Los Angeles"
+python scripts/run_simulation.py --county "Los Angeles" \
+    --start-year 2015 --end-year 2022 --weather-samples 100
 ```
 
 ---
