@@ -165,18 +165,86 @@ All duration experiments were run on this dev set with 10 weather samples before
 
 ### Batch execution strategy
 
-The production run (300 fires × 100 samples × 12 workers) is split into 3 batches of 100 fires. This allows monitoring memory between batches, checking for systematic failures, and restarting from the last completed fire if anything goes wrong.
+The production run (300 fires × 100 samples × 12 workers) was split into 3 batches of 100 fires. This allowed monitoring memory between batches and deploying code optimizations mid-run.
 
 ---
 
-## 6. Open Questions
+## 6. Production Run Results (March 2026)
+
+### Execution
+
+| Batch | Fires | Workers | Time | Code Version |
+|-------|-------|---------|------|-------------|
+| 1 (0-99) | 97/97 succeeded | 12 | 3.3 hours | pre-optimization |
+| 2 (100-199) | 100/100 succeeded | 12 | 14.5 hours | pre-optimization |
+| 3 (200-299) | 100/100 succeeded | 12 | 1.7 hours | 3.6x optimized |
+| **Total** | **298/300** | | **19.5 hours** | |
+
+Two fires skipped (HILLS #214 and WRIGHT #236) — ignition points in non-burnable fuel with no burnable cell within 5km. Batch 2 was anomalously slow (14.5h vs 3.3h for batch 1) likely due to more variable weather events for mid-range fires; batch 3 with the optimized code ran in 1.7h.
+
+### Burn probability distribution (298 fires, 100 weather samples each)
+
+**Per-fire statistics** (among cells with P > 0):
+
+|  | P5 | P25 | P50 | P75 | P95 |
+|--|-----|-----|-----|-----|-----|
+| Mean P(burn) | 0.11 | 0.17 | 0.21 | 0.27 | 0.37 |
+| Median P(burn) | 0.03 | 0.07 | 0.11 | 0.16 | 0.31 |
+| Footprint (cells P>0.01) | 139k | 446k | 788k | 1,512k | 2,935k |
+
+**Cell-level distribution** (pooled across all fires):
+- 34% of cells have P < 0.05 (fringe — burns only in extreme weather draws)
+- 49% have P in [0.05, 0.50) (informative middle range with meaningful variation)
+- 17% have P ≥ 0.50 (core area near ignition)
+- 0.12% have P = 1.0 (saturated)
+
+Every fire had at least some cells with P = 1.0 (the ignition point itself), and no fires had zero burn output.
+
+### Actual-weather hindcast mode
+
+Added `--actual-weather` flag that extracts the real GridMET weather from each fire's alarm-to-containment dates and runs a single deterministic simulation. This produces a "what would have burned under the real weather" comparison.
+
+Test on ATLAS (Oct 8 – Nov 1, 2017, 24 active days): actual weather produced 300k acres (5.8x actual, expected for unsuppressed 24-day sim) vs stochastic mean of 46k acres (0.88x actual). The stochastic Monte Carlo average is closer to reality because it integrates over events of varying severity, while the actual-weather mode runs the full unsuppressed containment window.
+
+Output goes to `<output-dir>/actual_weather/fire_NNNN/burn_probability_actual.tif`, separate from stochastic results.
+
+---
+
+## 7. Performance Optimization History
+
+### Optimization timeline
+
+| Optimization | Speedup | Cumulative |
+|-------------|---------|-----------|
+| LUT-based phi_w in `_update_period` | 1.7x | 1.7x |
+| 30-min timestep (was 15-min) | 1.4x | 2.3x |
+| Cached `np.unique` across weather periods | 1.3x | 3.0x |
+| Vectorized `_add_neighbors_batch` | 1.2x | 3.6x |
+
+### Failed optimization: boolean frontier mask
+
+Attempted replacing the Python `set` frontier with a boolean `is_frontier` numpy array to eliminate set↔array conversions. **This was a regression** — `np.where(is_frontier)` on a 25M-cell grid per cascade iteration was far more expensive than `list(frontier)` on the ~1k-10k element set. Reverted to set-based tracking with vectorized neighbor addition.
+
+**Lesson:** For sparse data structures (frontier is ~0.01% of grid), Python sets beat numpy boolean masks for iteration and membership testing. Numpy wins when you need full-grid operations.
+
+### Remaining optimization opportunities
+
+| Optimization | Effort | Expected Gain |
+|-------------|--------|---------------|
+| Numba JIT the cascade loop | Medium | ~2-3x on main loop |
+| Pre-clip all 300 landscapes once | Low | Saves ~8s I/O per fire |
+| Pass arrays directly (skip rasterio re-read) | Medium | Saves ~1s per sample |
+
+---
+
+## 8. Open Questions
 
 1. **Suppression model:** Small fires are overpredicted because the model doesn't account for suppression. A per-day probabilistic containment factor could help but needs empirical calibration.
 
 2. **max_days tuning:** The 7-day cap was chosen for computational tractability. Increasing to 14-21 days would improve calibration for fires >50k acres but roughly doubles runtime.
 
-3. **Degenerate ignitions:** A few fires (like CARR) have ignition points that can't find nearby burnable fuel. These could be flagged and excluded from aggregation.
+3. **Degenerate ignitions:** Two fires (HILLS #214, WRIGHT #236) had ignition points that couldn't find nearby burnable fuel. A future improvement could try alternative ignition placement strategies (e.g., searching within the fire perimeter rather than radially from the WFIGS point).
 
 4. **Crown fire:** The current model only simulates surface fire. Adding Van Wagner (1977) crown fire initiation would improve predictions in dense conifer forests.
 
-5. **Validation at scale:** The 0.87 AUC was measured on the Sonoma County pilot with 42 fires. The statewide run (300 fires) needs its own validation pass, comparing simulated burn probability to actual fire perimeters for each fire.
+5. **Validation at scale:** The 0.87 AUC was measured on the Sonoma County pilot with 42 fires. The statewide run (298 fires) needs its own validation pass, comparing simulated burn probability to actual fire perimeters.

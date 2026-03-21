@@ -14,7 +14,9 @@ This document describes a Monte Carlo simulation model that estimates the probab
 
 For each historical ignition, the model samples 100 fire weather events of variable duration (1-7 active days, jointly determined by ERC and precipitation). Fire spread is simulated using the Rothermel (1972) equations with Scott/Burgan 40 fuel models, fuel moisture from the Simard EMC model, and 6-hour weather updates.
 
-The current production run covers the **top 300 California fires by acreage (2015-2022)** with 100 weather samples per fire.
+The production run covers the **top 300 California fires by acreage (2015-2022)** with 100 weather samples per fire. **298 fires completed** (2 skipped due to non-burnable ignition points), producing burn probability rasters at 30m resolution.
+
+**Burn probability distribution:** 34% of affected cells have P < 0.05 (fringe), 49% in [0.05, 0.50) (informative middle), 17% ≥ 0.50 (core), and only 0.12% saturated at P = 1.0.
 
 **Early Validation (Sonoma County pilot):** AUC-ROC of 0.87 on holdout fires, with 73% recall at the 10% probability threshold.
 

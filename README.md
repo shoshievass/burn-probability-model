@@ -191,15 +191,32 @@ python scripts/merge_top_fire_results.py --input-dir data_30m/output/top_fires_3
 python scripts/validate_results.py
 ```
 
+## Production Run Results
+
+**298/300 fires completed** (2 skipped — ignition points in non-burnable fuel), 100 weather samples each, 0 failures.
+
+Cell-level burn probability distribution (pooled across all fires):
+- 34% of cells have P < 0.05 (fringe — burns only in extreme weather)
+- 49% have P in [0.05, 0.50) (informative middle range)
+- 17% have P ≥ 0.50 (core area near ignition)
+- 0.12% have P = 1.0
+
+See `docs/lab_notebook.md` for detailed results, optimization history, and failed approaches.
+
 ## Memory and Performance
 
 | Parameter | Value |
 |-----------|-------|
 | Grid per fire | 5000×5000 cells (75km buffer at 30m) |
-| Peak RSS per worker | ~2.5 GB (with `del fuel` fix) |
-| Time per fire (100 samples) | ~15-20 min |
+| Peak RSS per worker | ~2.5 GB |
 | Safe worker count (256 GB RAM) | 12 |
-| Total time (300 fires, 12 workers) | ~7-8 hours |
+| Total time (300 fires, optimized) | ~2 hours per batch of 100 |
+
+Optimizations applied (3.6x total speedup over initial implementation):
+- LUT-based phi_w computation in weather period updates
+- 30-min timestep (was 15-min)
+- Cached `np.unique` across weather period updates
+- Vectorized frontier neighbor addition
 
 The `--skip-existing` flag checks for output files (not just directories), so crashed runs can be safely resumed.
 
