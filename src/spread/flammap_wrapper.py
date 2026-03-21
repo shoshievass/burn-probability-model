@@ -490,6 +490,15 @@ def run_basic_fire_spread(
     first_moistures = weather_to_moistures(_weather_periods[0])
     R0_grid, intermediates, waf_grid = precompute_fuel_data(fuel_model, first_moistures)
 
+    # Cache grid metadata for subsequent weather period updates
+    # (np.unique on 25M cells is expensive; fuel codes don't change)
+    _fuel_cache = {
+        "unique_codes": np.unique(fuel_model),
+        "max_code": None,  # set below after max_code is computed
+        "clamped": None,   # set below
+        "waf_lut": None,   # set below
+    }
+
     # Build per-cell Rothermel slope factor grids (fuel-dependent, reusable)
     slope_clamped = np.clip(slope, 0, 80)
     tan_slope = np.tan(np.radians(slope_clamped)).astype(np.float32)
@@ -515,6 +524,11 @@ def run_basic_fire_spread(
         if fm is not None:
             waf_lut[code] = wind_adjustment_factor(fm.delta)
     del waf_grid  # no longer needed — we use waf_lut directly
+
+    # Complete the fuel cache for subsequent _update_period calls
+    _fuel_cache["max_code"] = max_code
+    _fuel_cache["clamped"] = clamped_codes
+    _fuel_cache["waf_lut"] = waf_lut.astype(np.float64)
 
     upslope_dir_rad = np.radians((aspect + 180) % 360).astype(np.float32)
     del slope, aspect, elevation  # no longer needed for spread computation
@@ -569,7 +583,7 @@ def run_basic_fire_spread(
 
         # Recompute fuel moisture and R0 for this weather period
         moistures = weather_to_moistures(wp)
-        new_R0, new_inter, _ = precompute_fuel_data(fuel_model, moistures)
+        new_R0, new_inter, _ = precompute_fuel_data(fuel_model, moistures, _cache=_fuel_cache)
         R0_grid[:] = new_R0
 
         # Build per-cell phi_w via LUT (avoids per-code boolean mask on full grid)
@@ -582,18 +596,24 @@ def run_basic_fire_spread(
         phi_w_head[:] = pw_lut[clamped_codes]
 
     # ── Active front tracking ──
+    # Use a set for O(1) membership/removal on the small frontier,
+    # but vectorize neighbor addition for newly-burned cells.
     frontier = set()
 
-    def _add_neighbors_to_frontier(r, c):
+    def _add_neighbors_batch(rows, cols):
+        """Vectorized: add unburned burnable neighbors of given cells to frontier."""
         for di in range(8):
-            nr = r + dr_arr[di]
-            nc = c + dc_arr[di]
-            if 0 <= nr < height and 0 <= nc < width:
-                if not burned[nr, nc] and burnable[nr, nc]:
-                    frontier.add((nr, nc))
+            nr = rows + dr_arr[di]
+            nc = cols + dc_arr[di]
+            valid = (nr >= 0) & (nr < height) & (nc >= 0) & (nc < width)
+            vr, vc = nr[valid], nc[valid]
+            mask = ~burned[vr, vc] & burnable[vr, vc]
+            for r, c in zip(vr[mask].tolist(), vc[mask].tolist()):
+                frontier.add((r, c))
 
-    for r, c in ignition_cells:
-        _add_neighbors_to_frontier(r, c)
+    ign_r = np.array([r for r, c in ignition_cells], dtype=np.intp)
+    ign_c = np.array([c for r, c in ignition_cells], dtype=np.intp)
+    _add_neighbors_batch(ign_r, ign_c)
 
     for step in range(n_steps):
         if not frontier:
@@ -621,7 +641,7 @@ def run_basic_fire_spread(
             cand = np.array(list(frontier), dtype=np.intp)
             cand_rows = cand[:, 0]
             cand_cols = cand[:, 1]
-            new_arrival = np.full(len(cand_rows), np.inf)
+            new_arrival = np.full(len(cand_rows), np.inf, dtype=np.float32)
 
             for ni in range(8):
                 src_r = cand_rows - dr_arr[ni]
@@ -679,8 +699,7 @@ def run_basic_fire_spread(
 
             newly_burned = set(zip(br2.tolist(), bc2.tolist()))
             frontier -= newly_burned
-            for r, c in newly_burned:
-                _add_neighbors_to_frontier(r, c)
+            _add_neighbors_batch(br2, bc2)
 
     # Set arrival time to NaN for unburned cells
     arrival_time[~burned] = np.nan

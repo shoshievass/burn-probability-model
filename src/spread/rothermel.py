@@ -281,6 +281,7 @@ def eccentricity_from_lb(lb: float) -> float:
 def precompute_fuel_data(
     fuel_codes: np.ndarray,
     moistures: Dict[str, float],
+    _cache: Optional[Dict] = None,
 ) -> tuple:
     """Precompute per-cell R0, Rothermel intermediates, and WAF for a grid.
 
@@ -290,6 +291,10 @@ def precompute_fuel_data(
         Fuel model codes per cell.
     moistures : dict
         Keys: "1hr", "10hr", "100hr", "live_herb", "live_woody" (fractions).
+    _cache : dict, optional
+        If provided, reuses cached unique_codes, clamped, max_code, and
+        waf_lut from a previous call (fuel codes don't change between
+        weather periods, only moisture values do).
 
     Returns
     -------
@@ -306,7 +311,21 @@ def precompute_fuel_data(
     mlh = moistures.get("live_herb", 0.60)
     mlw = moistures.get("live_woody", 0.90)
 
-    unique_codes = np.unique(fuel_codes)
+    # Reuse cached grid metadata if available (np.unique is expensive on 25M cells)
+    if _cache is not None:
+        unique_codes = _cache["unique_codes"]
+        max_code = _cache["max_code"]
+        clamped = _cache["clamped"]
+        waf_lut = _cache["waf_lut"]
+    else:
+        unique_codes = np.unique(fuel_codes)
+        max_code = max(
+            max((int(c) for c in unique_codes if c >= 0), default=0),
+            int(fuel_codes[fuel_codes >= 0].max()) if (fuel_codes >= 0).any() else 0,
+        ) + 1
+        clamped = np.clip(fuel_codes, 0, max_code - 1)
+        waf_lut = None  # will be built below
+
     intermediates = {}
     r0_lookup = {}
     waf_lookup = {}
@@ -324,20 +343,19 @@ def precompute_fuel_data(
         r0_lookup[int(code)] = r.R0 * 0.3048  # ft/min → m/min
         waf_lookup[int(code)] = wind_adjustment_factor(fm.delta)
 
-    # Build grids via lookup (only non-negative codes)
-    positive_codes = [c for c in r0_lookup.keys() if c >= 0]
-    max_code = max(max(positive_codes, default=0), int(fuel_codes[fuel_codes >= 0].max()) if (fuel_codes >= 0).any() else 0) + 1
+    # Build R0 grid via LUT
     r0_lut = np.zeros(max_code, dtype=np.float64)
-    waf_lut = np.full(max_code, 0.4, dtype=np.float64)
     for code, val in r0_lookup.items():
         if 0 <= code < max_code:
             r0_lut[code] = val
-    for code, val in waf_lookup.items():
-        if 0 <= code < max_code:
-            waf_lut[code] = val
-
-    clamped = np.clip(fuel_codes, 0, max_code - 1)
     R0_grid = r0_lut[clamped]
+
+    # Build WAF grid (only if not cached)
+    if waf_lut is None:
+        waf_lut = np.full(max_code, 0.4, dtype=np.float64)
+        for code, val in waf_lookup.items():
+            if 0 <= code < max_code:
+                waf_lut[code] = val
     waf_grid = waf_lut[clamped]
 
     return R0_grid, intermediates, waf_grid
