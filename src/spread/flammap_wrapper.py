@@ -18,6 +18,7 @@ from src.spread.rothermel import (
     compute_slope_factor,
     length_to_breadth,
     eccentricity_from_lb,
+    wind_adjustment_factor,
 )
 from src.spread.fuel_moisture import weather_to_moistures
 
@@ -506,11 +507,22 @@ def run_basic_fire_spread(
     phi_s_full = (5.275 * np.power(np.maximum(beta_grid, 1e-6), -0.3) * tan_slope_sq).astype(np.float32)
     del beta_grid, tan_slope_sq  # free intermediates
 
+    # WAF lookup table (indexed by fuel code) for _update_period
+    from src.spread.fuel_models import get_fuel_model as _get_fm
+    waf_lut = np.full(max_code, 0.4, dtype=np.float32)
+    for code in positive_codes:
+        fm = _get_fm(code)
+        if fm is not None:
+            waf_lut[code] = wind_adjustment_factor(fm.delta)
+    del waf_grid  # no longer needed — we use waf_lut directly
+
     upslope_dir_rad = np.radians((aspect + 180) % 360).astype(np.float32)
     del slope, aspect, elevation  # no longer needed for spread computation
 
-    # Time stepping — use cell_size / 2 as max step (15 min at 30m)
-    max_step = max(1.0, min(30.0, cell_size / 2.0))
+    # Time stepping — use cell_size as max step (30 min at 30m)
+    # 15 min was overly conservative; 30 min halves timestep count
+    # with minimal accuracy loss for multi-day fires.
+    max_step = max(1.0, min(60.0, cell_size))
     internal_timestep = min(timestep_minutes, max_step)
     n_steps = int(duration_minutes / internal_timestep)
     time_per_step = internal_timestep
@@ -560,13 +572,14 @@ def run_basic_fire_spread(
         new_R0, new_inter, _ = precompute_fuel_data(fuel_model, moistures)
         R0_grid[:] = new_R0
 
-        # Build per-cell phi_w for head fire direction
+        # Build per-cell phi_w via LUT (avoids per-code boolean mask on full grid)
+        pw_lut = np.zeros(max_code, dtype=np.float32)
         for code, r in new_inter.items():
-            if r.R0 <= 0:
+            if r.R0 <= 0 or code < 0 or code >= max_code:
                 continue
-            midflame = ws * waf_grid[fuel_model == code][0] if (fuel_model == code).any() else ws * 0.4
-            pw = compute_wind_factor(r, midflame)
-            phi_w_head[fuel_model == code] = pw
+            midflame = ws * waf_lut[code] if code < len(waf_lut) else ws * 0.4
+            pw_lut[code] = compute_wind_factor(r, midflame)
+        phi_w_head[:] = pw_lut[clamped_codes]
 
     # ── Active front tracking ──
     frontier = set()
