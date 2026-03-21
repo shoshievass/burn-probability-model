@@ -16,7 +16,7 @@ from config.settings import RAW_DATA_DIR, PROCESSED_DATA_DIR
 
 # Sonoma County approximate bounds in EPSG:3310
 BOUNDS_ALBERS = (-245000, -15000, -180000, 50000)  # minx, miny, maxx, maxy
-RESOLUTION = 270  # meters
+RESOLUTION = 30  # meters
 
 
 def create_synthetic_dem():

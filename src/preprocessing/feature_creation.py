@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 def create_static_features(
     bounds: Tuple[float, float, float, float],
-    resolution: int = 270,
+    resolution: int = 30,
     output_dir: Optional[Path] = None,
 ) -> Dict[str, Path]:
     """
@@ -106,7 +106,7 @@ def create_dynamic_features(
     date: datetime,
     gridmet_ds: xr.Dataset,
     bounds: Tuple[float, float, float, float],
-    resolution: int = 270,
+    resolution: int = 30,
     output_dir: Optional[Path] = None,
 ) -> Dict[str, np.ndarray]:
     """
@@ -281,7 +281,7 @@ def create_training_dataset(
             date=date,
             gridmet_ds=gridmet_ds,
             bounds=None,  # Will be derived from point
-            resolution=270,
+            resolution=30,
         )
 
         for name, arr in dynamic.items():

@@ -13,6 +13,37 @@ from config.settings import get_config
 logger = logging.getLogger(__name__)
 
 
+# Mapping from full GridMET variable names to the short names used
+# throughout this codebase.  Applied once when a dataset is first
+# touched so that all downstream code can rely on short names.
+_GRIDMET_NAME_MAP = {
+    "daily_maximum_temperature": "tmmx",
+    "daily_minimum_temperature": "tmmn",
+    "daily_maximum_relative_humidity": "rmax",
+    "daily_minimum_relative_humidity": "rmin",
+    "daily_mean_wind_speed": "vs",
+    "daily_mean_wind_direction": "th",
+    "precipitation_amount": "pr",
+    "daily_mean_energy_release_component-g": "erc",
+    "dead_fuel_moisture_100hr": "fm100",
+    "dead_fuel_moisture_1000hr": "fm1000",
+    "burning_index_g": "bi",
+}
+
+
+def _normalize_gridmet(ds: xr.Dataset) -> xr.Dataset:
+    """Rename long-form GridMET variable names to short names and fix
+    longitude convention (ensure values are in -180..180)."""
+    rename = {k: v for k, v in _GRIDMET_NAME_MAP.items() if k in ds.data_vars}
+    if rename:
+        ds = ds.rename(rename)
+    # Fix longitude: if values are 0-360, shift to -180..180
+    if "lon" in ds.coords and float(ds.lon.max()) > 180:
+        ds = ds.assign_coords(lon=(ds.lon + 180) % 360 - 180)
+        ds = ds.sortby("lon")
+    return ds
+
+
 @dataclass
 class WeatherScenario:
     """Weather scenario for fire simulation."""
@@ -85,9 +116,7 @@ def create_weather_stream(
     """
     scenarios = []
 
-    # Adjust longitude for GridMET (0-360)
-    if lon < 0:
-        lon += 360
+    gridmet_ds = _normalize_gridmet(gridmet_ds)
 
     for day_offset in range(n_days):
         date = start_date + timedelta(days=day_offset)
@@ -197,9 +226,7 @@ def sample_weather_scenario(
     """
     rng = np.random.default_rng(random_state)
 
-    # Adjust longitude for GridMET
-    if lon < 0:
-        lon += 360
+    gridmet_ds = _normalize_gridmet(gridmet_ds)
 
     # Get time series at location
     try:
@@ -337,3 +364,321 @@ def get_fuel_moisture_from_weather(scenario: WeatherScenario) -> Dict[str, float
 
 # Need pandas for date conversion
 import pandas as pd
+
+
+@dataclass
+class FireWeatherEvent:
+    """Result of sampling a fire weather event with variable duration."""
+    scenarios: List[WeatherScenario]  # one per 6h period
+    duration_minutes: int  # total active burn time
+    n_active_days: int  # number of active burning days
+
+
+def sample_fire_weather_event(
+    gridmet_ds: xr.Dataset,
+    lat: float,
+    lon: float,
+    period_minutes: int = 360,
+    active_hours_per_day: float = 12.0,
+    erc_percentile: float = 75.0,
+    precip_threshold_mm: float = 2.5,
+    max_days: int = 14,
+    random_state: Optional[int] = None,
+) -> FireWeatherEvent:
+    """
+    Sample a fire weather event with weather-conditioned duration.
+
+    Picks a random fire-season start date, then walks forward through
+    consecutive GridMET days while fire weather persists. A day supports
+    active spread if ERC exceeds the location-specific ``erc_percentile``
+    of fire-season values AND precipitation is below threshold.
+
+    Using a percentile-based ERC threshold adapts to local climate:
+    a location with high baseline ERC (e.g., Southern Sierra) requires
+    a higher absolute ERC to sustain a fire event than a coastal location.
+
+    Parameters
+    ----------
+    gridmet_ds : xr.Dataset
+        GridMET historical dataset.
+    lat, lon : float
+        Location in WGS 84.
+    period_minutes : int
+        Length of each weather sub-period (default 360 = 6 h).
+    active_hours_per_day : float
+        Hours of active daytime burning per day (default 12).
+    erc_percentile : float
+        Percentile of fire-season ERC above which active spread occurs
+        (default 75). Higher = shorter events, more extreme weather.
+    precip_threshold_mm : float
+        Precipitation (mm) above which fire is suppressed (default 2.5).
+    max_days : int
+        Maximum fire duration in active burn days (default 14).
+    random_state : int, optional
+        RNG seed.
+
+    Returns
+    -------
+    FireWeatherEvent
+        Weather scenarios and total active burn duration.
+    """
+    rng = np.random.default_rng(random_state)
+
+    gridmet_ds = _normalize_gridmet(gridmet_ds)
+
+    try:
+        point_data = gridmet_ds.sel(lat=lat, lon=lon, method="nearest")
+    except Exception:
+        # Fallback: 1-day event with default weather
+        default = _get_default_scenario(datetime.now())
+        periods_per_day = int(active_hours_per_day * 60 / period_minutes)
+        return FireWeatherEvent(
+            scenarios=[default] * periods_per_day,
+            duration_minutes=int(active_hours_per_day * 60),
+            n_active_days=1,
+        )
+
+    # Fire season mask (Jun-Oct)
+    fire_mask = (point_data["day"].dt.month >= 6) & (point_data["day"].dt.month <= 10)
+    fire_data = point_data.sel(day=fire_mask)
+    n_fire_days = len(fire_data["day"])
+
+    if n_fire_days == 0:
+        default = _get_default_scenario(datetime.now())
+        periods_per_day = int(active_hours_per_day * 60 / period_minutes)
+        return FireWeatherEvent(
+            scenarios=[default] * periods_per_day,
+            duration_minutes=int(active_hours_per_day * 60),
+            n_active_days=1,
+        )
+
+    # Compute location-specific ERC threshold from fire-season distribution
+    fire_erc = fire_data["erc"].values if "erc" in fire_data else np.full(n_fire_days, 60.0)
+    erc_threshold = float(np.nanpercentile(fire_erc, erc_percentile))
+
+    # Pre-extract arrays for the full time series (not just fire season)
+    # so we can walk forward from a fire-season start date into fall
+    all_days = point_data["day"].values
+    all_erc = point_data["erc"].values if "erc" in point_data else np.full(len(all_days), 60.0)
+    all_pr = point_data["pr"].values if "pr" in point_data else np.zeros(len(all_days))
+
+    # Pick a random fire-season start date that is above the ERC threshold
+    # (fires start on days with active fire weather)
+    fire_day_indices = np.where(fire_mask.values)[0]
+    fire_erc_at_indices = all_erc[fire_day_indices]
+    above_thresh = fire_erc_at_indices >= erc_threshold
+    if above_thresh.any():
+        eligible_starts = fire_day_indices[above_thresh]
+    else:
+        eligible_starts = fire_day_indices
+    start_idx = rng.choice(eligible_starts)
+
+    # Walk forward from start date while fire weather persists
+    active_day_indices = []
+    for offset in range(max_days):
+        idx = start_idx + offset
+        if idx >= len(all_days):
+            break
+        erc_val = float(all_erc[idx])
+        pr_val = float(all_pr[idx])
+        if erc_val >= erc_threshold and pr_val < precip_threshold_mm:
+            active_day_indices.append(idx)
+        else:
+            break
+
+    # Ensure at least 1 active day (the start date itself)
+    if len(active_day_indices) == 0:
+        active_day_indices = [start_idx]
+
+    # Build weather scenarios: periods_per_day periods for each active day
+    periods_per_day = max(1, int(active_hours_per_day * 60 / period_minutes))
+    scenarios: List[WeatherScenario] = []
+
+    for day_idx in active_day_indices:
+        sampled_day = point_data.isel(day=day_idx)
+        sampled_date = pd.to_datetime(sampled_day["day"].values)
+
+        temp_max_k = float(sampled_day["tmmx"].values) if "tmmx" in sampled_day else 300
+        temp_min_k = float(sampled_day["tmmn"].values) if "tmmn" in sampled_day else 280
+        temp_max_f_val = (temp_max_k - 273.15) * 9 / 5 + 32
+        temp_min_f_val = (temp_min_k - 273.15) * 9 / 5 + 32
+
+        rh_max = float(sampled_day["rmax"].values) if "rmax" in sampled_day else 60
+        rh_min = float(sampled_day["rmin"].values) if "rmin" in sampled_day else 20
+
+        ws = float(sampled_day["vs"].values) if "vs" in sampled_day else 5
+        wind_speed_mph = ws * 2.237
+
+        wind_dir = float(sampled_day["th"].values) if "th" in sampled_day else 270
+
+        precip = float(sampled_day["pr"].values) if "pr" in sampled_day else 0
+        precip_in = precip / 25.4
+
+        erc = float(sampled_day["erc"].values) if "erc" in sampled_day else 50
+
+        fm100 = float(sampled_day["fm100"].values) if "fm100" in sampled_day else 10
+        fm_1hr = max(2, fm100 - 4)
+        fm_10hr = max(3, fm100 - 2)
+
+        is_extreme = wind_speed_mph > 25 and rh_min < 15 and temp_max_f_val > 85
+
+        scenario = WeatherScenario(
+            date=sampled_date,
+            temp_max_f=temp_max_f_val,
+            temp_min_f=temp_min_f_val,
+            rh_max=rh_max,
+            rh_min=rh_min,
+            wind_speed_mph=wind_speed_mph,
+            wind_direction=wind_dir,
+            precipitation=precip_in,
+            erc=erc,
+            fuel_moisture_1hr=fm_1hr,
+            fuel_moisture_10hr=fm_10hr,
+            fuel_moisture_100hr=fm100,
+            is_extreme=is_extreme,
+        )
+
+        # Repeat the same day's weather for each sub-period within the day
+        for _ in range(periods_per_day):
+            scenarios.append(scenario)
+
+    n_active_days = len(active_day_indices)
+    duration_minutes = int(n_active_days * active_hours_per_day * 60)
+
+    return FireWeatherEvent(
+        scenarios=scenarios,
+        duration_minutes=duration_minutes,
+        n_active_days=n_active_days,
+    )
+
+
+def sample_weather_sequence(
+    gridmet_ds: xr.Dataset,
+    lat: float,
+    lon: float,
+    duration_minutes: int = 2880,
+    period_minutes: int = 360,
+    season: Optional[str] = "fire",
+    temp_window_f: float = 10.0,
+    random_state: Optional[int] = None,
+) -> List[WeatherScenario]:
+    """
+    Sample a sequence of weather periods for a multi-hour simulation.
+
+    The first period is drawn uniformly from the empirical distribution of
+    fire-season days. Each subsequent period is drawn *conditionally* —
+    from days whose max temperature is within ``temp_window_f`` degrees (F)
+    of the previous period — so that temperature stays realistic while wind
+    speed and direction vary naturally.
+
+    Parameters
+    ----------
+    gridmet_ds : xr.Dataset
+        GridMET historical dataset.
+    lat, lon : float
+        Location in WGS 84.
+    duration_minutes : int
+        Total simulation length (default 2880 = 48 h).
+    period_minutes : int
+        Length of each weather period (default 360 = 6 h).
+    season : str, optional
+        Restrict pool to season ("fire" = Jun-Oct).
+    temp_window_f : float
+        Half-width of the temperature conditioning window (°F).
+        A sampled day at 95 °F allows next draws in [85, 105] °F.
+    random_state : int, optional
+        RNG seed for reproducibility.
+
+    Returns
+    -------
+    list[WeatherScenario]
+        One scenario per period.  len == ceil(duration / period).
+    """
+    rng = np.random.default_rng(random_state)
+    n_periods = int(np.ceil(duration_minutes / period_minutes))
+
+    gridmet_ds = _normalize_gridmet(gridmet_ds)
+
+    try:
+        point_data = gridmet_ds.sel(lat=lat, lon=lon, method="nearest")
+    except Exception:
+        return [_get_default_scenario(datetime.now())] * n_periods
+
+    # Filter to fire season
+    if season == "fire":
+        mask = (point_data["day"].dt.month >= 6) & (point_data["day"].dt.month <= 10)
+        point_data = point_data.sel(day=mask)
+
+    n_days = len(point_data["day"])
+    if n_days == 0:
+        return [_get_default_scenario(datetime.now())] * n_periods
+
+    # Pre-compute max temperature array in °F for conditioning
+    if "tmmx" in point_data:
+        tmmx_f = (point_data["tmmx"].values - 273.15) * 9 / 5 + 32
+    else:
+        tmmx_f = np.full(n_days, 90.0)
+
+    scenarios: List[WeatherScenario] = []
+    prev_temp_f: Optional[float] = None
+
+    for _ in range(n_periods):
+        # Build candidate mask conditioned on previous temperature
+        if prev_temp_f is not None:
+            eligible = np.abs(tmmx_f - prev_temp_f) <= temp_window_f
+            eligible_idx = np.where(eligible)[0]
+            if len(eligible_idx) == 0:
+                # Fallback: widen to full pool if no match
+                eligible_idx = np.arange(n_days)
+        else:
+            eligible_idx = np.arange(n_days)
+
+        day_idx = rng.choice(eligible_idx)
+        sampled_day = point_data.isel(day=day_idx)
+        sampled_date = pd.to_datetime(sampled_day["day"].values)
+
+        # Extract weather variables (same logic as sample_weather_scenario)
+        temp_max_k = float(sampled_day["tmmx"].values) if "tmmx" in sampled_day else 300
+        temp_min_k = float(sampled_day["tmmn"].values) if "tmmn" in sampled_day else 280
+        temp_max_f_val = (temp_max_k - 273.15) * 9 / 5 + 32
+        temp_min_f_val = (temp_min_k - 273.15) * 9 / 5 + 32
+
+        rh_max = float(sampled_day["rmax"].values) if "rmax" in sampled_day else 60
+        rh_min = float(sampled_day["rmin"].values) if "rmin" in sampled_day else 20
+
+        ws = float(sampled_day["vs"].values) if "vs" in sampled_day else 5
+        wind_speed_mph = ws * 2.237
+
+        wind_dir = float(sampled_day["th"].values) if "th" in sampled_day else 270
+
+        precip = float(sampled_day["pr"].values) if "pr" in sampled_day else 0
+        precip_in = precip / 25.4
+
+        erc = float(sampled_day["erc"].values) if "erc" in sampled_day else 50
+
+        fm100 = float(sampled_day["fm100"].values) if "fm100" in sampled_day else 10
+        fm_1hr = max(2, fm100 - 4)
+        fm_10hr = max(3, fm100 - 2)
+
+        is_extreme = wind_speed_mph > 25 and rh_min < 15 and temp_max_f_val > 85
+
+        scenario = WeatherScenario(
+            date=sampled_date,
+            temp_max_f=temp_max_f_val,
+            temp_min_f=temp_min_f_val,
+            rh_max=rh_max,
+            rh_min=rh_min,
+            wind_speed_mph=wind_speed_mph,
+            wind_direction=wind_dir,
+            precipitation=precip_in,
+            erc=erc,
+            fuel_moisture_1hr=fm_1hr,
+            fuel_moisture_10hr=fm_10hr,
+            fuel_moisture_100hr=fm100,
+            is_extreme=is_extreme,
+        )
+
+        scenarios.append(scenario)
+        prev_temp_f = temp_max_f_val
+
+    return scenarios

@@ -131,7 +131,7 @@ class IgnitionFeatureEngineer:
         self,
         date: datetime,
         bounds: Tuple[float, float, float, float],
-        resolution: int = 270,
+        resolution: int = 30,
     ) -> Dict[str, np.ndarray]:
         """
         Compute features for entire grid.

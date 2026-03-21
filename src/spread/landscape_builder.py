@@ -289,7 +289,7 @@ class LandscapeBuilder:
         with open(path, "wb") as f:
             # Write header (simplified - see full spec for complete header)
             header = struct.pack(
-                "<iiddddiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiddddiddhhhhhhhhhhh256s",
+                "<iidddddiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiddddiddhhhhhhhhhh256s",
                 21 if include_crown else 0,  # Crown fuels present
                 0,  # Ground fuels
                 lat,  # Latitude

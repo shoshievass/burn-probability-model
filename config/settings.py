@@ -19,7 +19,7 @@ SRC_DIR = PROJECT_ROOT / "src"
 @dataclass
 class GridConfig:
     """Grid configuration for raster processing."""
-    resolution: int = 270  # meters, matches FSim
+    resolution: int = 30  # meters, LANDFIRE native resolution
     crs: str = "EPSG:3310"  # California Albers (meters)
     nodata: float = -9999.0
 
@@ -52,11 +52,11 @@ class SpreadModelConfig:
     """Configuration for fire spread model (FlamMap)."""
     flammap_path: str = "/usr/local/bin/flammap"  # Adjust to actual install path
     landscape_resolution: int = 30  # LANDFIRE native resolution
-    output_resolution: int = 270  # Upscale for Monte Carlo
+    output_resolution: int = 30  # Native resolution for Monte Carlo
 
     # Simulation parameters
     simulation_duration: int = 480  # minutes (8 hours)
-    timestep: int = 30  # minutes
+    timestep: int = 60  # minutes
     spot_probability: float = 0.1
 
     # Crown fire settings

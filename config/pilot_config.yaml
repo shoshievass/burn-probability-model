@@ -34,7 +34,7 @@ years:
 
 resolution:
   # Grid resolution for modeling
-  grid_m: 270  # meters, matches FSim
+  grid_m: 30  # meters, LANDFIRE native
   landfire_m: 30  # native LANDFIRE
   dem_m: 10  # native 3DEP
 

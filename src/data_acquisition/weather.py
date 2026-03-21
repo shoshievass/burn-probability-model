@@ -138,19 +138,10 @@ def download_gridmet_variable(
         end_date = f"{years[1]}-12-31"
         ds = ds.sel(day=slice(start_date, end_date))
 
-        # Subset by space (GridMET uses lon/lat)
-        # GridMET longitude is in 0-360 format, convert bounds
+        # Subset by space (GridMET uses standard WGS84 lon/lat)
+        # lon is ascending, lat is descending
         minx, miny, maxx, maxy = bounds
-        if minx < 0:
-            minx += 360
-        if maxx < 0:
-            maxx += 360
-
-        ds = ds.sel(lon=slice(minx, maxx), lat=slice(maxy, miny))  # lat is descending
-
-        # Rename coordinates back to standard
-        if "lon" in ds.coords:
-            ds = ds.assign_coords(lon=(ds.lon - 360).where(ds.lon > 180, ds.lon))
+        ds = ds.sel(lon=slice(minx, maxx), lat=slice(maxy, miny))
 
         # Save to file
         output_file = output_dir / f"{variable}_{years[0]}_{years[1]}.nc"

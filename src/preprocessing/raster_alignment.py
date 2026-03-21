@@ -23,7 +23,7 @@ def align_rasters(
     raster_paths: List[Path],
     output_dir: Optional[Path] = None,
     target_crs: str = "EPSG:3310",
-    target_resolution: int = 270,
+    target_resolution: int = 30,
     bounds: Optional[Tuple[float, float, float, float]] = None,
     resampling: Resampling = Resampling.bilinear,
 ) -> Dict[str, Path]:

@@ -142,19 +142,11 @@ def run_fire(
         return
     logger.info(f"Landscape: {lpath}")
 
-    # Load fuel for burnability check (prefer 30m LANDFIRE)
-    fuel_30m_dir = RAW_DATA_DIR / "landfire"
-    fuel_30m_files = list(fuel_30m_dir.glob("*FBFM40*.tif")) if fuel_30m_dir.exists() else []
-    if fuel_30m_files:
-        with rasterio.open(fuel_30m_files[0]) as src:
-            fuel = src.read(1)
-            fuel_transform = src.transform
-        logger.info(f"Burnability: 30m LANDFIRE ({fuel_30m_files[0].name})")
-    else:
-        with rasterio.open(lpath) as src:
-            fuel = src.read(4)
-            fuel_transform = src.transform
-        logger.info("Burnability: landscape fuel band (30m LANDFIRE not found)")
+    # Load fuel for burnability check from landscape (already CRS-aligned)
+    with rasterio.open(lpath) as src:
+        fuel = src.read(4)
+        fuel_transform = src.transform
+    logger.info("Burnability: landscape fuel band")
 
     # Validate ignition point
     ix, iy = float(fire["ignition_x"]), float(fire["ignition_y"])
@@ -168,6 +160,42 @@ def run_fire(
             return
         ix, iy = result
         logger.info(f"Nudged to ({ix:.0f}, {iy:.0f})")
+
+    # Free the statewide fuel band — it's ~4.8 GB and no longer needed
+    del fuel, fuel_transform
+
+    # ── Clip landscape to local window around ignition ──
+    # With weather-conditioned duration (max 7 active days at 12h/day),
+    # max head-fire ROS ~10m/min × 7×720 min = 50km, ×1.5 safety = 75km.
+    buffer_m = 75_000  # 75 km
+    import tempfile
+    with rasterio.open(lpath) as src:
+        full_transform = src.transform
+        full_w, full_h = src.width, src.height
+        # Compute window
+        col_center = int((ix - full_transform.c) / full_transform.a)
+        row_center = int((iy - full_transform.f) / full_transform.e)
+        cell_size = abs(full_transform.a)
+        buf_cells = int(buffer_m / cell_size)
+        row_off = max(0, row_center - buf_cells)
+        col_off = max(0, col_center - buf_cells)
+        row_end = min(full_h, row_center + buf_cells)
+        col_end = min(full_w, col_center + buf_cells)
+        window = rasterio.windows.Window(col_off, row_off, col_end - col_off, row_end - row_off)
+        win_transform = rasterio.windows.transform(window, full_transform)
+        data = src.read(window=window)
+        win_profile = src.profile.copy()
+        win_profile.update(
+            width=window.width, height=window.height,
+            transform=win_transform,
+        )
+
+    clipped_path = Path(tempfile.mkdtemp(prefix="fire_clip_")) / "landscape_clip.tif"
+    clipped_path.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(clipped_path, "w", **win_profile) as dst:
+        dst.write(data)
+    lpath = clipped_path
+    logger.info(f"Clipped landscape: {window.width}x{window.height} cells (buffer={buffer_m/1000:.0f}km)")
 
     # Load GridMET
     gridmet_ds = None
@@ -209,6 +237,7 @@ def run_fire(
 
     config = MonteCarloConfig(
         random_seed=seed + fire_index,
+        n_cores=1,  # Single core per fire; parallelism at fire level via --workers
     )
     engine = MonteCarloEngine(
         landscape_path=lpath,
@@ -246,6 +275,15 @@ def run_fire(
     logger.info(f"Max burn probability: {bp.max():.6f}")
     logger.info(f"Cells with P > 0.01: {(bp > 0.01).sum():,}")
     logger.info(f"Output: {fire_output_dir}")
+
+    # Cleanup: remove clipped landscape temp file and free memory
+    import gc, shutil
+    if clipped_path.exists():
+        shutil.rmtree(clipped_path.parent, ignore_errors=True)
+    del engine, mc_result, bp
+    if parcels is not None:
+        del parcels
+    gc.collect()
     logger.info("=" * 60)
 
 

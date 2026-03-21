@@ -33,13 +33,22 @@ years:
   weather_history_start: 2000
 
 resolution:
-  grid_m: 270  # matches FSim
+  grid_m: 30  # LANDFIRE native
 
 monte_carlo:
-  n_iterations: 10000
+  n_iterations: 10000       # For tile-based HPC runs
+  weather_samples: 100      # For top-fires workflow
   chunk_size: 100
 
-  # Weather sampling
+  # Weather-conditioned fire duration
+  # Each sample draws a fire weather event of variable duration.
+  # ERC percentile is computed per-location from fire-season GridMET.
+  erc_percentile: 75        # Location-specific threshold for active spread
+  precip_threshold_mm: 2.5  # Rain stops active spread
+  max_days: 7               # Cap on active burn days (increase to 14-21 for large fires)
+  active_hours_per_day: 12  # Daytime burning only
+
+  # Legacy weather sampling (used when GridMET not available)
   sample_extreme_weather: true
   extreme_weather_fraction: 0.15
   santa_ana_months: [9, 10, 11, 12]  # Sep-Dec
@@ -58,6 +67,11 @@ hpc:
   # Resource estimates
   estimated_node_hours: 400
   estimated_storage_tb: 10
+
+  # Desktop execution (top-fires workflow)
+  # 12 workers at ~2.5 GB/worker = 30 GB peak (safe on 256 GB)
+  # 24 workers caused OOM crash — see docs/lab_notebook.md
+  desktop_workers: 12
 
 validation:
   holdout_fraction: 0.30

@@ -1,20 +1,22 @@
-# Wildfire Burn Probability Model for Sonoma County
+# Wildfire Burn Probability Model for California
 ## Technical Methodology and Validation
 
 ---
 
 ## Executive Summary
 
-This document describes a Monte Carlo simulation model that estimates the probability that any given parcel in Sonoma County, California will burn in a wildfire. The model combines:
+This document describes a Monte Carlo simulation model that estimates the probability that any given parcel in California will burn in a wildfire. The model combines:
 
-1. **Real fire ignition locations** from historical fire perimeters (2015-2022)
-2. **Vegetation and fuel data** from the LANDFIRE national database
-3. **Terrain data** (slope, aspect, elevation) from USGS
-4. **Randomized weather conditions** representing the range of fire weather
+1. **Real fire ignition locations** from NIFC WFIGS point-of-origin data (2015-2022)
+2. **Vegetation and fuel data** from the LANDFIRE national database at native 30m resolution
+3. **Terrain data** (slope, aspect, elevation) from USGS 3DEP
+4. **Empirical weather conditions** sampled from GridMET historical fire season days (2010-2024)
 
-By simulating fire spread from each historical ignition point under 20 different weather scenarios (840 total simulations), we estimate the probability that each 270-meter grid cell—and each parcel—would burn.
+For each historical ignition, the model samples 100 fire weather events of variable duration (1-7 active days, jointly determined by ERC and precipitation). Fire spread is simulated using the Rothermel (1972) equations with Scott/Burgan 40 fuel models, fuel moisture from the Simard EMC model, and 6-hour weather updates.
 
-**Key Validation Result:** The model achieves an AUC-ROC of 0.87, meaning it successfully distinguishes between areas that burned and areas that did not. When the model predicts a location has ≥20% burn probability, that location actually burned 74% of the time.
+The current production run covers the **top 300 California fires by acreage (2015-2022)** with 100 weather samples per fire.
+
+**Early Validation (Sonoma County pilot):** AUC-ROC of 0.87 on holdout fires, with 73% recall at the 10% probability threshold.
 
 ---
 
@@ -49,11 +51,11 @@ The data is updated on a regular cycle (approximately every 2 years) to reflect 
 | **Canopy Cover** | Percentage of ground shaded by tree canopy | Affects wind speed at surface and fuel moisture |
 | **Canopy Height** | Average height of trees in meters | Affects transition to crown fire |
 
-**Resolution:** LANDFIRE data is natively 30 meters. We resample to 270 meters for computational efficiency, which is the same resolution used by the USFS Large Fire Simulator (FSim).
+**Resolution:** LANDFIRE data is natively 30 meters. We run at native 30m resolution for maximum spatial fidelity.
 
 **The Scott and Burgan 40 Fuel Model System**
 
-The fuel model is the most critical input. Each 270m cell is assigned one of 40 fuel types developed by Joe Scott and Robert Burgan (2005). These fuel models are grouped into categories:
+The fuel model is the most critical input. Each 30m cell is assigned one of 40 fuel types developed by Joe Scott and Robert Burgan (2005). These fuel models are grouped into categories:
 
 | Category | Codes | Description | Fire Behavior |
 |----------|-------|-------------|---------------|
@@ -126,7 +128,7 @@ The Wildland Fire Incident Geospatial Information System (WFIGS) is the national
 
 **Burnability validation:**
 
-All ignition coordinates are checked against the **30m native LANDFIRE FBFM40** fuel model raster (not the resampled 270m landscape). If the ignition lands in non-burnable fuel (water, urban, barren), an expanding-ring search finds the nearest burnable cell within the fire perimeter, prioritizing proximity to the original ignition point.
+All ignition coordinates are checked against the **30m native LANDFIRE FBFM40** fuel model raster. If the ignition lands in non-burnable fuel (water, urban, barren), an expanding-ring search finds the nearest burnable cell within the fire perimeter, prioritizing proximity to the original ignition point.
 
 **Coverage:** ~103,000 California records, substantive coverage from 2014 to present. For the 2015–2022 study period, most fires have WFIGS point-of-origin data.
 
@@ -209,8 +211,7 @@ ALGORITHM: Per-Ignition Conditional Monte Carlo Burn Probability
 
 INPUT:
   - K ignition points (WFIGS point-of-origin, matched to fire perimeters)
-  - Landscape raster (fuel, slope, aspect, canopy) at 270m
-  - 30m LANDFIRE FBFM40 raster (for burnability check)
+  - Landscape raster (fuel, slope, aspect, canopy) at 30m
   - GridMET historical weather (2010-2024)
   - Parcel polygons (optional)
 
@@ -299,31 +300,51 @@ Spread Rate = (Heat Released × Efficiency) / (Heat Required to Ignite Fuel)
 | Timber Litter (TL3) | 0.5-2 m/min | Forest floor, light wind |
 | Timber Understory (TU5) | 2-10 m/min | Forest with brush |
 
-### 2.4 Why 8 Hours? Why 20 Weather Samples?
+### 2.4 Weather-Conditioned Fire Duration
 
-**Simulation Duration (8 hours):**
+Rather than using a fixed simulation duration, each Monte Carlo sample draws a **fire weather event** of variable duration from GridMET. This jointly determines the weather conditions and how long the fire burns.
 
-We simulate 8 hours of fire spread, which represents:
-- A typical operational period before major suppression resources arrive
-- Enough time for a fire to establish and show directional spread
-- The initial "free burning" period before containment
+**How it works:**
 
-**Limitation:** Major fires like the Tubbs Fire (2017) burned for days. Our 8-hour window may underestimate the size of fires that would burn under sustained extreme conditions.
+1. Pick a random fire-season start date (June–October) where ERC exceeds the location-specific 75th percentile
+2. Walk forward through consecutive GridMET days while fire weather persists:
+   - ERC ≥ location-specific 75th percentile (adapts to local climate)
+   - Precipitation < 2.5 mm
+3. The fire burns for 12 hours per active day (daytime burning), capped at 7 active days (84 hours max)
 
-**Weather Samples (20 per ignition):**
+**Why a percentile-based ERC threshold?** California's fire season has widely varying baseline ERC by location. The Sierra foothills may have a fire-season ERC P75 of 91, while the southern coast has P75 of 44. A fixed threshold (like ERC > 50) would produce 30+ day events in dry areas and 1-day events in humid areas. The percentile approach normalizes across locations.
 
-With 20 weather samples, we capture:
-- 3 extreme weather scenarios (15%)
-- 17 normal weather scenarios (85%)
-- Variation in wind direction (affects which way fire spreads)
-- Variation in wind speed (affects how far fire spreads)
+**Duration distribution** (empirical, at ERC P75 with precip < 2.5mm):
+- Median: ~5 active days
+- 25th percentile: ~2 days
+- 75th percentile: ~11 days (capped to 7)
 
-**Why not more?** Computational cost. Each simulation takes ~1 second, so:
-- 42 ignitions × 20 samples = 840 simulations ≈ 15 minutes
-- 42 ignitions × 100 samples = 4,200 simulations ≈ 75 minutes
-- 42 ignitions × 1000 samples = 42,000 simulations ≈ 12 hours
+**Why not longer?** The 7-day cap balances accuracy with computational cost. Fires that burned for weeks (like the 2018 Ranch Fire at 54 days) are inherently underpredicted, but the cap prevents single weather samples from dominating the burn probability map. The cap can be increased for production runs.
 
-For production use, 100-1000 samples would provide more stable probability estimates.
+**Calibration results** (5-fire dev set):
+
+| Fire | Actual Acres | Duration | Sim/Actual |
+|------|-------------|----------|------------|
+| FAWN | 8,576 | 7 days | 0.91x |
+| ATLAS | 51,625 | 24 days | 0.88x |
+| RANCH | 410,202 | 54 days | 0.31x |
+
+Mid-range fires match well. The largest fires are underpredicted (actual duration exceeds cap) and the smallest fires are overpredicted (suppression not modeled).
+
+### 2.5 Weather Samples (100 per ignition)
+
+With 100 weather samples per ignition, each with variable duration:
+- Short events (1-2 days) produce small fires (~15k cells)
+- Long events (5-7 days) produce large fires (~500k-1M cells)
+- The burn probability reflects the full distribution of fire weather severity
+
+**Cell-level burn probability distribution** (pooled across 68 fires, 100 samples each):
+- 35% of cells with P > 0 have P < 0.05 (fringe area)
+- 48% have P in [0.05, 0.50) (informative middle range)
+- 17% have P ≥ 0.50 (core area near ignition)
+- Only 0.1% have P = 1.0
+
+**Computational cost:** ~15-20 minutes per fire with 100 samples. 300 fires with 12 workers ≈ 7-8 hours.
 
 ---
 
@@ -440,7 +461,7 @@ Beyond statistics, we can visually compare the burn probability map to actual fi
 | Metric | Value |
 |--------|-------|
 | Grid dimensions | 475 rows × 466 columns |
-| Cell size | 270 meters |
+| Cell size | 30 meters |
 | Total cells | 221,350 |
 | Mean burn probability | 3.88% |
 | Maximum burn probability | 28.9% |
@@ -492,11 +513,11 @@ Beyond statistics, we can visually compare the burn probability map to actual fi
 
 | Missing Factor | Why It Matters | Impact on Results |
 |----------------|----------------|-------------------|
-| **Fuel moisture** | Dry fuels burn faster; wet fuels may not burn | May over-predict in wet areas |
+| **Suppression** | Firefighting contains fires | Over-predicts burn extent for small/medium fires |
 | **Spotting** | Embers can start fires miles ahead | Under-predicts extreme fire spread |
-| **Suppression** | Firefighting contains fires | Over-predicts burn extent |
-| **Time-varying weather** | Wind changes during fires | Simplifies spread patterns |
-| **Fire duration** | We simulate 8 hours; fires burn for days | Under-predicts large fire sizes |
+| **Crown fire** | Fire can transition to canopy | Under-predicts intensity in dense forests |
+| **Diurnal weather cycle** | Fires die down at night, reactivate in afternoon | Overestimates nighttime spread |
+| **Multi-week duration** | Max 7 active days; some fires burn for months | Under-predicts largest fires (>50k acres) |
 
 ### 5.2 Appropriate Use Cases
 
@@ -512,12 +533,22 @@ Beyond statistics, we can visually compare the burn probability map to actual fi
 - Predicting ignition likelihood (we use historical ignitions)
 - Fine-scale (individual structure) risk assessment
 
-### 5.3 Recommendations for Improvement
+### 5.3 What the Model DOES Include (recent improvements)
 
-1. **Longer simulations:** Increase from 8 to 24-72 hours
-2. **More weather samples:** Increase from 100 to 500-1000 per ignition
-3. **Fuel moisture:** Incorporate Energy Release Component (ERC) or 100-hour fuel moisture
-4. **Spotting model:** Add probabilistic ember transport for extreme wind events
+| Factor | Implementation |
+|--------|---------------|
+| **Fuel moisture (dead)** | Simard (1968) EMC from temperature + humidity; GridMET fm100 for 100-hr class |
+| **Fuel moisture (live)** | ERC-driven live herb and woody moisture |
+| **Time-varying weather** | Weather updates every 6 hours from consecutive GridMET days |
+| **Variable fire duration** | 1-7 active days, jointly sampled with weather severity |
+| **Dynamic herb transfer** | Scott/Burgan curing model transfers live herb load to dead 1-hr as moisture drops |
+
+### 5.4 Recommendations for Further Improvement
+
+1. **Increase max_days** from 7 to 14-21 for better calibration on fires >50k acres
+2. **Add spotting model** — probabilistic ember transport for extreme wind events
+3. **Crown fire transition** — Rothermel surface + Van Wagner crown fire initiation
+4. **Suppression model** — probabilistic containment factor per active day to reduce over-prediction for small fires
 ---
 
 ## Appendix A: Glossary

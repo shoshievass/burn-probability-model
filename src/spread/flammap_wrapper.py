@@ -1,6 +1,7 @@
 """Python wrapper for FlamMap fire spread simulation."""
 
 import logging
+import math
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,6 +12,14 @@ import numpy as np
 import rasterio
 
 from config.settings import get_config, PROCESSED_DATA_DIR
+from src.spread.rothermel import (
+    precompute_fuel_data,
+    compute_wind_factor,
+    compute_slope_factor,
+    length_to_breadth,
+    eccentricity_from_lb,
+)
+from src.spread.fuel_moisture import weather_to_moistures
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +34,7 @@ class FlamMapConfig:
 
     # Simulation parameters
     simulation_time: int = 480  # minutes
-    timestep: int = 30  # minutes
+    timestep: int = 60  # minutes
 
     # Ignition
     ignition_file: Optional[Path] = None  # Shapefile or coordinates
@@ -326,9 +335,12 @@ def run_basic_fire_spread(
     ignition_file: Optional[Path] = None,
     ignition_point: Optional[Tuple[float, float]] = None,
     duration_minutes: int = 480,
-    timestep_minutes: int = 30,
+    timestep_minutes: int = 60,
     wind_speed: float = 10.0,
     wind_direction: float = 270.0,
+    weather_periods: Optional[List[Dict[str, float]]] = None,
+    weather_period_minutes: int = 360,
+    buffer_m: Optional[float] = None,
 ) -> Dict[str, np.ndarray]:
     """
     Run basic fire spread simulation without FlamMap.
@@ -350,9 +362,21 @@ def run_basic_fire_spread(
     timestep_minutes : int
         Time step
     wind_speed : float
-        Wind speed (m/s)
+        Wind speed (m/s). Used when weather_periods is None.
     wind_direction : float
-        Wind from direction (degrees, 0=N, 90=E, 180=S, 270=W)
+        Wind from direction (degrees, 0=N, 90=E, 180=S, 270=W).
+        Used when weather_periods is None.
+    weather_periods : list of dict, optional
+        Sequence of weather dicts, each with 'wind_speed' (m/s) and
+        'wind_direction' (degrees). Each entry covers weather_period_minutes
+        of simulation time. If provided, wind_speed/wind_direction are ignored.
+    weather_period_minutes : int
+        Duration of each weather period in minutes (default 360 = 6 hours).
+    buffer_m : float, optional
+        If set and ignition_point is provided, read only a window of
+        buffer_m meters around the ignition. Reduces memory for large
+        rasters.  The returned arrays cover only the clipped window;
+        'row_offset' and 'col_offset' give the position in the full grid.
 
     Returns
     -------
@@ -361,27 +385,48 @@ def run_basic_fire_spread(
     """
     logger.info("Running basic fire spread simulation")
 
-    # Load landscape
+    # Load landscape (optionally clipped around ignition point)
+    row_offset = 0
+    col_offset = 0
     with rasterio.open(landscape_path) as src:
-        if src.count >= 4:
-            elevation = src.read(1).astype(float)
-            slope = src.read(2).astype(float)
-            aspect = src.read(3).astype(float)
-            fuel_model = src.read(4).astype(int)
-        else:
-            # Single band - assume fuel model
-            fuel_model = src.read(1).astype(int)
-            elevation = np.zeros_like(fuel_model, dtype=float)
-            slope = np.zeros_like(fuel_model, dtype=float)
-            aspect = np.zeros_like(fuel_model, dtype=float)
+        window = None
+        if buffer_m is not None and ignition_point is not None:
+            full_transform = src.transform
+            col_center = int((ignition_point[0] - full_transform.c) / full_transform.a)
+            row_center = int((ignition_point[1] - full_transform.f) / full_transform.e)
+            cs = abs(full_transform.a)
+            buf_cells = int(buffer_m / cs)
+            row_off = max(0, row_center - buf_cells)
+            col_off = max(0, col_center - buf_cells)
+            row_end = min(src.height, row_center + buf_cells)
+            col_end = min(src.width, col_center + buf_cells)
+            window = rasterio.windows.Window(
+                col_off, row_off, col_end - col_off, row_end - row_off
+            )
+            row_offset = row_off
+            col_offset = col_off
 
-        transform = src.transform
+        if src.count >= 4:
+            elevation = src.read(1, window=window).astype(np.float32)
+            slope = src.read(2, window=window).astype(np.float32)
+            aspect = src.read(3, window=window).astype(np.float32)
+            fuel_model = src.read(4, window=window).astype(np.int16)
+        else:
+            fuel_model = src.read(1, window=window).astype(np.int16)
+            elevation = np.zeros_like(fuel_model, dtype=np.float32)
+            slope = np.zeros_like(fuel_model, dtype=np.float32)
+            aspect = np.zeros_like(fuel_model, dtype=np.float32)
+
+        if window is not None:
+            transform = rasterio.windows.transform(window, src.transform)
+        else:
+            transform = src.transform
         height, width = fuel_model.shape
         cell_size = abs(transform[0])
 
     # Initialize burned area and arrival time
     burned = np.zeros((height, width), dtype=bool)
-    arrival_time = np.full((height, width), np.inf)
+    arrival_time = np.full((height, width), np.float32(np.inf), dtype=np.float32)
 
     # Set ignition
     ignition_cells = []
@@ -410,9 +455,6 @@ def run_basic_fire_spread(
         arrival_time[row_idx, col] = 0
         ignition_cells.append((row_idx, col))
 
-    # Compute base spread rate from fuel model (m/min)
-    base_ros = _get_base_spread_rates(fuel_model)
-
     # Determine burnable mask
     burnable = (
         ((fuel_model >= 1) & (fuel_model <= 13)) |  # Anderson 13
@@ -421,164 +463,211 @@ def run_basic_fire_spread(
     non_burnable = np.isin(fuel_model, [91, 92, 93, 98, 99, -9999, 0])
     burnable = burnable & ~non_burnable
 
-    # Wind direction: convert from "wind from" to "wind to" direction
-    # Wind blowing FROM 270 (west) means fire spreads TO the east
-    wind_to_deg = (wind_direction + 180) % 360
-    wind_to_rad = np.radians(wind_to_deg)
-
-    # Compute elliptical spread parameters based on wind speed
-    # Length-to-breadth ratio increases with wind speed (Anderson 1983)
-    # LB = 1 + 0.25 * wind_speed (approximate relationship)
-    length_to_breadth = 1.0 + 0.25 * wind_speed
-    length_to_breadth = min(length_to_breadth, 8.0)  # Cap at realistic max
-
-    # Eccentricity of ellipse
-    if length_to_breadth > 1:
-        eccentricity = np.sqrt(1 - 1 / (length_to_breadth ** 2))
+    # ── Build per-period weather list ──
+    if weather_periods is not None:
+        _weather_periods = []
+        for wp in weather_periods:
+            _weather_periods.append({
+                "wind_speed": wp.get("wind_speed", wind_speed),
+                "wind_direction": wp.get("wind_direction", wind_direction),
+                "temp_max": wp.get("temp_max", 85.0),
+                "rh_min": wp.get("rh_min", 20.0),
+                "erc": wp.get("erc"),
+                "fm100": wp.get("fm100"),
+            })
     else:
-        eccentricity = 0
+        _weather_periods = [{
+            "wind_speed": wind_speed,
+            "wind_direction": wind_direction,
+            "temp_max": 85.0,
+            "rh_min": 20.0,
+            "erc": None,
+            "fm100": None,
+        }]
 
-    # 8-connected neighbor offsets (row, col) and their angles from center
-    # Angles: 0=N, 45=NE, 90=E, 135=SE, 180=S, 225=SW, 270=W, 315=NW
-    neighbors = [
-        (-1, 0, 0),      # N
-        (-1, 1, 45),     # NE
-        (0, 1, 90),      # E
-        (1, 1, 135),     # SE
-        (1, 0, 180),     # S
-        (1, -1, 225),    # SW
-        (0, -1, 270),    # W
-        (-1, -1, 315),   # NW
-    ]
+    # ── Initial Rothermel precomputation (first weather period) ──
+    first_moistures = weather_to_moistures(_weather_periods[0])
+    R0_grid, intermediates, waf_grid = precompute_fuel_data(fuel_model, first_moistures)
 
-    # Distance to each neighbor in cells
-    neighbor_distances = [
-        cell_size,                    # N
-        cell_size * np.sqrt(2),       # NE
-        cell_size,                    # E
-        cell_size * np.sqrt(2),       # SE
-        cell_size,                    # S
-        cell_size * np.sqrt(2),       # SW
-        cell_size,                    # W
-        cell_size * np.sqrt(2),       # NW
-    ]
+    # Build per-cell Rothermel slope factor grids (fuel-dependent, reusable)
+    slope_clamped = np.clip(slope, 0, 80)
+    tan_slope = np.tan(np.radians(slope_clamped)).astype(np.float32)
+    tan_slope_sq = tan_slope ** 2
+    del slope_clamped, tan_slope  # free intermediates
+    # phi_s = 5.275 * beta^(-0.3) * tan^2(slope) — need per-cell beta
+    positive_codes = [c for c in intermediates.keys() if c >= 0]
+    max_code = max(positive_codes, default=0) + 1
+    beta_lut = np.full(max_code, 0.001, dtype=np.float32)
+    for code, r in intermediates.items():
+        if 0 <= code < max_code:
+            beta_lut[code] = r.beta
+    clamped_codes = np.clip(fuel_model, 0, max_code - 1)
+    beta_grid = beta_lut[clamped_codes]
+    phi_s_full = (5.275 * np.power(np.maximum(beta_grid, 1e-6), -0.3) * tan_slope_sq).astype(np.float32)
+    del beta_grid, tan_slope_sq  # free intermediates
 
-    # Precompute slope effect for uphill/downhill spread
-    # Slope in degrees, aspect in degrees (direction slope faces)
-    slope_rad = np.radians(np.clip(slope, 0, 60))  # Cap extreme slopes
+    upslope_dir_rad = np.radians((aspect + 180) % 360).astype(np.float32)
+    del slope, aspect, elevation  # no longer needed for spread computation
 
-    # Time stepping - use smaller internal timestep for accuracy
-    # but more iterations for longer fire spread
-    internal_timestep = min(timestep_minutes, 5)  # 5 min max internal step
+    # Time stepping — use cell_size / 2 as max step (15 min at 30m)
+    max_step = max(1.0, min(30.0, cell_size / 2.0))
+    internal_timestep = min(timestep_minutes, max_step)
     n_steps = int(duration_minutes / internal_timestep)
-    time_per_step = internal_timestep  # minutes
+    time_per_step = internal_timestep
+
+    # Neighbor arrays
+    dr_arr = np.array([-1, -1, 0, 1, 1, 1, 0, -1], dtype=np.intp)
+    dc_arr = np.array([0, 1, 1, 1, 0, -1, -1, -1], dtype=np.intp)
+    neighbor_angle_rad = np.radians(np.array([0, 45, 90, 135, 180, 225, 270, 315]))
+    neighbor_dist = np.array([cell_size, cell_size * 1.4142, cell_size,
+                              cell_size * 1.4142, cell_size, cell_size * 1.4142,
+                              cell_size, cell_size * 1.4142])
 
     logger.info(f"Running {n_steps} timesteps of {time_per_step} min each")
 
+    # ── Helper: compute per-period wind/ellipse params + recompute R0 if needed ──
+    _last_period = -1
+    _cur_wind_to_rad = 0.0
+    _cur_ecc = 0.0
+    _cur_wind_speed_ms = 0.0
+
+    # Per-cell Rothermel wind coefficient grids (rebuilt per period)
+    # We precompute phi_w per unique fuel code, then broadcast.
+    R0_grid = R0_grid.astype(np.float32)
+    phi_w_head = np.zeros_like(R0_grid)  # wind factor for head fire direction
+
+    def _update_period(period_idx):
+        nonlocal _last_period, _cur_wind_to_rad, _cur_ecc, _cur_wind_speed_ms
+        nonlocal R0_grid, phi_w_head
+        if period_idx == _last_period:
+            return
+        _last_period = period_idx
+
+        wp = _weather_periods[min(period_idx, len(_weather_periods) - 1)]
+        ws = wp["wind_speed"]
+        wd = wp["wind_direction"]
+        _cur_wind_speed_ms = ws
+        wt_deg = (wd + 180) % 360
+        _cur_wind_to_rad = math.radians(wt_deg)
+
+        # Anderson (1983) ellipse
+        midflame_mph_approx = ws * 2.237 * 0.4  # rough WAF for initial LB
+        lb = length_to_breadth(midflame_mph_approx)
+        _cur_ecc = eccentricity_from_lb(lb)
+
+        # Recompute fuel moisture and R0 for this weather period
+        moistures = weather_to_moistures(wp)
+        new_R0, new_inter, _ = precompute_fuel_data(fuel_model, moistures)
+        R0_grid[:] = new_R0
+
+        # Build per-cell phi_w for head fire direction
+        for code, r in new_inter.items():
+            if r.R0 <= 0:
+                continue
+            midflame = ws * waf_grid[fuel_model == code][0] if (fuel_model == code).any() else ws * 0.4
+            pw = compute_wind_factor(r, midflame)
+            phi_w_head[fuel_model == code] = pw
+
+    # ── Active front tracking ──
+    frontier = set()
+
+    def _add_neighbors_to_frontier(r, c):
+        for di in range(8):
+            nr = r + dr_arr[di]
+            nc = c + dc_arr[di]
+            if 0 <= nr < height and 0 <= nc < width:
+                if not burned[nr, nc] and burnable[nr, nc]:
+                    frontier.add((nr, nc))
+
+    for r, c in ignition_cells:
+        _add_neighbors_to_frontier(r, c)
+
     for step in range(n_steps):
+        if not frontier:
+            break
+
         current_time = step * time_per_step
+        deadline = current_time + time_per_step
+        current_period = int(current_time // weather_period_minutes)
+        _update_period(current_period)
 
-        # Find active fire front (burned cells that might spread)
-        from scipy.ndimage import binary_dilation
-        kernel = np.ones((3, 3), dtype=bool)
-        potential_spread = binary_dilation(burned, structure=kernel) & ~burned & burnable
+        # Per-direction elliptical reduction factors (scalar per direction)
+        dir_factors = np.empty(8)
+        for ni in range(8):
+            theta = neighbor_angle_rad[ni] - _cur_wind_to_rad
+            if _cur_ecc > 0:
+                dir_factors[ni] = (1.0 - _cur_ecc) / max(1.0 - _cur_ecc * np.cos(theta), 0.01)
+            else:
+                dir_factors[ni] = 1.0
 
-        # Get coordinates of potential spread cells
-        spread_candidates = np.argwhere(potential_spread)
+        # Cascade loop
+        for _cascade in range(10000):
+            if not frontier:
+                break
 
-        if len(spread_candidates) == 0:
-            continue
+            cand = np.array(list(frontier), dtype=np.intp)
+            cand_rows = cand[:, 0]
+            cand_cols = cand[:, 1]
+            new_arrival = np.full(len(cand_rows), np.inf)
 
-        for target_row, target_col in spread_candidates:
-            # Check each neighbor that is already burning
-            min_arrival = np.inf
+            for ni in range(8):
+                src_r = cand_rows - dr_arr[ni]
+                src_c = cand_cols - dc_arr[ni]
 
-            for dr, dc, neighbor_angle in neighbors:
-                src_row = target_row - dr
-                src_col = target_col - dc
-
-                if not (0 <= src_row < height and 0 <= src_col < width):
-                    continue
-                if not burned[src_row, src_col]:
-                    continue
-
-                # Calculate spread direction angle (from source to target)
-                spread_angle_deg = neighbor_angle
-                spread_angle_rad = np.radians(spread_angle_deg)
-
-                # Distance to this neighbor
-                idx = neighbors.index((dr, dc, neighbor_angle))
-                distance = neighbor_distances[idx]
-
-                # Base spread rate from fuel model at target cell
-                ros_base = base_ros[target_row, target_col]
-                if ros_base <= 0:
+                valid = (src_r >= 0) & (src_r < height) & (src_c >= 0) & (src_c < width)
+                if not valid.any():
                     continue
 
-                # 1. WIND EFFECT - Elliptical spread shape
-                # Calculate angle difference between spread direction and wind direction
-                angle_diff = spread_angle_rad - wind_to_rad
-                # Use ellipse equation: r = a * (1 - e) / (1 - e * cos(theta))
-                # where a = semi-major axis, e = eccentricity
-                # This gives faster spread downwind, slower upwind
-                if eccentricity > 0:
-                    # Ellipse factor: 1.0 at downwind, reduced at flanks/upwind
-                    cos_angle = np.cos(angle_diff)
-                    # Headfire (downwind) gets full LB multiplier
-                    # Backfire (upwind) gets 1/LB multiplier
-                    # Flanks get 1.0
-                    wind_factor = (1 + eccentricity * cos_angle) / (1 - eccentricity ** 2)
-                    wind_factor = max(wind_factor, 0.1)  # Minimum spread rate
-                else:
-                    wind_factor = 1.0
+                v_idx = np.where(valid)[0]
+                is_burned = burned[src_r[v_idx], src_c[v_idx]]
+                v_idx = v_idx[is_burned]
+                if len(v_idx) == 0:
+                    continue
 
-                # Additional wind speed multiplier on base rate
-                wind_speed_factor = 1.0 + 0.15 * wind_speed
+                tr = cand_rows[v_idx]
+                tc = cand_cols[v_idx]
+                sr = src_r[v_idx]
+                sc = src_c[v_idx]
 
-                # 2. SLOPE EFFECT - Fires spread faster uphill
-                # Calculate if we're spreading uphill or downhill
-                target_elev = elevation[target_row, target_col]
-                src_elev = elevation[src_row, src_col]
-                elev_diff = target_elev - src_elev
+                r0 = R0_grid[tr, tc]
+                has_ros = r0 > 0
+                if not has_ros.any():
+                    continue
+                vi2 = v_idx[has_ros]
+                tr2, tc2 = tr[has_ros], tc[has_ros]
+                sr2, sc2 = sr[has_ros], sc[has_ros]
+                r0_2 = r0[has_ros]
 
-                # Slope at target cell
-                target_slope = slope_rad[target_row, target_col]
+                # Rothermel slope factor projected along spread direction
+                slope_align = np.cos(neighbor_angle_rad[ni] - upslope_dir_rad[tr2, tc2])
+                phi_s_dir = phi_s_full[tr2, tc2] * np.maximum(slope_align, 0.0)
 
-                # Check if spread direction aligns with upslope
-                # Aspect is direction the slope faces (downhill direction)
-                target_aspect = aspect[target_row, target_col]
-                upslope_direction = (target_aspect + 180) % 360
+                # Head fire ROS = R0 * (1 + phi_w + phi_s), then elliptical reduction
+                R_head = r0_2 * (1.0 + phi_w_head[tr2, tc2] + phi_s_dir)
+                ros_eff = R_head * dir_factors[ni]
 
-                # Angle between spread direction and upslope
-                slope_alignment = np.cos(np.radians(spread_angle_deg - upslope_direction))
+                travel = neighbor_dist[ni] / np.maximum(ros_eff, 1e-6)
+                pot_arrival = arrival_time[sr2, sc2] + travel
 
-                # Slope factor: Rothermel uses phi_s = 5.275 * beta^(-0.3) * tan(slope)^2
-                # Simplified: faster uphill, slower downhill
-                if slope_alignment > 0:  # Spreading uphill
-                    # Uphill acceleration: tan^2 relationship
-                    slope_factor = 1.0 + 5.0 * (np.tan(target_slope) ** 2) * slope_alignment
-                else:  # Spreading downhill or across slope
-                    # Slight reduction for downhill spread
-                    slope_factor = 1.0 + 0.5 * slope_alignment
+                better = pot_arrival < new_arrival[vi2]
+                new_arrival[vi2] = np.where(better, pot_arrival, new_arrival[vi2])
 
-                slope_factor = np.clip(slope_factor, 0.2, 10.0)
+            burns_now = new_arrival <= deadline
+            if not burns_now.any():
+                break
 
-                # 3. Combined spread rate (m/min)
-                ros_effective = ros_base * wind_factor * wind_speed_factor * slope_factor
+            br = cand_rows[burns_now]
+            bc = cand_cols[burns_now]
+            at = new_arrival[burns_now]
+            better = at < arrival_time[br, bc]
+            br2, bc2, at2 = br[better], bc[better], at[better]
+            arrival_time[br2, bc2] = at2
+            burned[br2, bc2] = True
 
-                # Time to spread this distance
-                if ros_effective > 0:
-                    travel_time = distance / ros_effective  # minutes
-                    potential_arrival = arrival_time[src_row, src_col] + travel_time
-
-                    if potential_arrival < min_arrival:
-                        min_arrival = potential_arrival
-
-            # Check if fire arrives at this cell during this timestep
-            if min_arrival <= current_time + time_per_step:
-                if min_arrival < arrival_time[target_row, target_col]:
-                    arrival_time[target_row, target_col] = min_arrival
-                    burned[target_row, target_col] = True
+            newly_burned = set(zip(br2.tolist(), bc2.tolist()))
+            frontier -= newly_burned
+            for r, c in newly_burned:
+                _add_neighbors_to_frontier(r, c)
 
     # Set arrival time to NaN for unburned cells
     arrival_time[~burned] = np.nan
@@ -589,137 +678,12 @@ def run_basic_fire_spread(
         "burned_area": burned.astype(np.uint8),
         "arrival_time": arrival_time,
         "transform": transform,
+        "row_offset": row_offset,
+        "col_offset": col_offset,
     }
 
 
-def _get_base_spread_rates(fuel_model: np.ndarray) -> np.ndarray:
-    """
-    Get base spread rates for each fuel model.
-
-    Parameters
-    ----------
-    fuel_model : ndarray
-        Fuel model codes
-
-    Returns
-    -------
-    ndarray
-        Base spread rate in m/min for each cell
-    """
-    # Base spread rates for fuel models (m/min at no wind/slope)
-    # From Rothermel 1972 (Anderson 13) and Scott/Burgan 2005 (FBFM40)
-    base_ros = {
-        # Anderson 13 models
-        1: 5.0,   # Short grass
-        2: 2.5,   # Timber grass
-        3: 15.0,  # Tall grass
-        4: 8.0,   # Chaparral
-        5: 2.0,   # Short brush
-        6: 2.5,   # Dormant brush
-        7: 3.5,   # Southern rough
-        8: 0.5,   # Closed timber litter
-        9: 1.5,   # Hardwood litter
-        10: 2.5,  # Timber understory
-        11: 1.5,  # Light logging slash
-        12: 3.0,  # Medium logging slash
-        13: 4.0,  # Heavy logging slash
-        # Scott/Burgan 40 models
-        101: 5.0, 102: 8.0, 103: 10.0, 104: 15.0, 105: 12.0,
-        106: 10.0, 107: 18.0, 108: 20.0, 109: 25.0,  # GR1-9
-        121: 3.0, 122: 5.0, 123: 6.0, 124: 8.0,  # GS1-4
-        141: 3.0, 142: 4.0, 143: 5.0, 144: 6.0, 145: 8.0,
-        146: 4.0, 147: 6.0, 148: 4.0, 149: 6.0,  # SH1-9
-        161: 2.0, 162: 3.0, 163: 4.0, 164: 3.0, 165: 5.0,  # TU1-5
-        181: 0.5, 182: 0.8, 183: 1.0, 184: 1.2, 185: 1.5,
-        186: 1.8, 187: 2.0, 188: 2.5, 189: 3.0,  # TL1-9
-        201: 3.0, 202: 4.0, 203: 5.0, 204: 6.0,  # SB1-4
-    }
-
-    # Initialize spread rate array
-    ros = np.zeros_like(fuel_model, dtype=float)
-
-    for model, rate in base_ros.items():
-        ros[fuel_model == model] = rate
-
-    return ros
-
-
-def _compute_spread_rate(
-    fuel_model: np.ndarray,
-    slope: np.ndarray,
-    aspect: np.ndarray,
-    wind_speed: float,
-    wind_direction: float,
-) -> np.ndarray:
-    """
-    Compute fire spread rate using simplified Rothermel equations.
-
-    Parameters
-    ----------
-    fuel_model : ndarray
-        Fuel model codes (Anderson 13)
-    slope : ndarray
-        Slope in degrees
-    aspect : ndarray
-        Aspect in degrees
-    wind_speed : float
-        Wind speed (m/s)
-    wind_direction : float
-        Wind from direction (degrees)
-
-    Returns
-    -------
-    ndarray
-        Spread rate in m/s
-    """
-    # Base spread rates for fuel models (m/min at no wind/slope)
-    # From Rothermel 1972 (Anderson 13) and Scott/Burgan 2005 (FBFM40)
-    base_ros = {
-        # Anderson 13 models
-        1: 5.0,   # Short grass
-        2: 2.5,   # Timber grass
-        3: 15.0,  # Tall grass
-        4: 8.0,   # Chaparral
-        5: 2.0,   # Short brush
-        6: 2.5,   # Dormant brush
-        7: 3.5,   # Southern rough
-        8: 0.5,   # Closed timber litter
-        9: 1.5,   # Hardwood litter
-        10: 2.5,  # Timber understory
-        11: 1.5,  # Light logging slash
-        12: 3.0,  # Medium logging slash
-        13: 4.0,  # Heavy logging slash
-        # Scott/Burgan 40 models (GR = grass, GS = grass-shrub, SH = shrub, TU = timber-understory, TL = timber-litter, SB = slash)
-        101: 5.0, 102: 8.0, 103: 10.0, 104: 15.0, 105: 12.0, 106: 10.0, 107: 18.0, 108: 20.0, 109: 25.0,  # GR1-9
-        121: 3.0, 122: 5.0, 123: 6.0, 124: 8.0,  # GS1-4
-        141: 3.0, 142: 4.0, 143: 5.0, 144: 6.0, 145: 8.0, 146: 4.0, 147: 6.0, 148: 4.0, 149: 6.0,  # SH1-9
-        161: 2.0, 162: 3.0, 163: 4.0, 164: 3.0, 165: 5.0,  # TU1-5
-        181: 0.5, 182: 0.8, 183: 1.0, 184: 1.2, 185: 1.5, 186: 1.8, 187: 2.0, 188: 2.5, 189: 3.0,  # TL1-9
-        201: 3.0, 202: 4.0, 203: 5.0, 204: 6.0,  # SB1-4
-    }
-
-    # Initialize spread rate
-    ros = np.zeros_like(slope, dtype=float)
-
-    for model, rate in base_ros.items():
-        ros[fuel_model == model] = rate
-
-    # Wind factor (simplified)
-    wind_factor = 1 + 0.1 * wind_speed  # Increases with wind
-
-    # Slope factor (simplified)
-    # Upslope spread is faster
-    slope_rad = np.radians(slope)
-    slope_factor = 1 + 2 * np.tan(slope_rad)
-    slope_factor = np.clip(slope_factor, 1, 10)
-
-    # Apply factors
-    ros = ros * wind_factor * slope_factor
-
-    # Convert to m/s
-    ros = ros / 60
-
-    return ros
+    # Legacy lookup functions removed — now using src.spread.rothermel
 
 
 def _create_ignition_shapefile(

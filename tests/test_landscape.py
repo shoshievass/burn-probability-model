@@ -9,6 +9,22 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
+def _write_raster(path, data, bounds, resolution, crs="EPSG:3310"):
+    """Helper to write a numpy array as a GeoTIFF."""
+    import rasterio
+
+    nrows, ncols = data.shape
+    transform = rasterio.transform.from_bounds(
+        bounds[0], bounds[1], bounds[2], bounds[3], ncols, nrows
+    )
+    with rasterio.open(
+        path, "w", driver="GTiff",
+        height=nrows, width=ncols, count=1,
+        dtype=data.dtype, crs=crs, transform=transform,
+    ) as dst:
+        dst.write(data, 1)
+
+
 class TestLandscapeBuilder:
     """Tests for LandscapeBuilder class."""
 
@@ -17,82 +33,89 @@ class TestLandscapeBuilder:
         from src.spread.landscape_builder import LandscapeBuilder
 
         bounds = (-200000, 0, -100000, 100000)
-        builder = LandscapeBuilder(bounds=bounds, resolution=270)
+        builder = LandscapeBuilder(bounds=bounds, resolution=30)
 
-        assert builder.ncols == 370  # (100000) / 270
-        assert builder.nrows == 370
-        assert builder.resolution == 270
+        assert builder.ncols == 3333  # 100000 / 30
+        assert builder.nrows == 3333
+        assert builder.resolution == 30
 
-    def test_add_layers(self):
-        """Test adding layers to landscape."""
+    def test_add_dem(self):
+        """Test adding DEM creates elevation, slope, and aspect layers."""
         from src.spread.landscape_builder import LandscapeBuilder
 
-        bounds = (0, 0, 27000, 27000)  # 100x100 cells at 270m
-        builder = LandscapeBuilder(bounds=bounds, resolution=270)
+        nrows, ncols = 100, 100
+        bounds = (0, 0, ncols * 30, nrows * 30)
 
-        # Add required layers
-        elevation = np.random.rand(100, 100) * 1000 + 500
-        slope = np.random.rand(100, 100) * 45
-        aspect = np.random.rand(100, 100) * 360
-        fuel = np.random.randint(1, 14, size=(100, 100))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dem_path = Path(tmpdir) / "dem.tif"
+            elevation = (np.random.rand(nrows, ncols) * 1000 + 500).astype(np.float32)
+            _write_raster(dem_path, elevation, bounds, 30)
 
-        builder.add_layer("elevation", elevation)
-        builder.add_layer("slope", slope)
-        builder.add_layer("aspect", aspect)
-        builder.add_layer("fuel_model", fuel)
+            builder = LandscapeBuilder(bounds=bounds, resolution=30)
+            builder.add_dem(dem_path)
 
-        assert "elevation" in builder.layers
-        assert "slope" in builder.layers
-        assert "aspect" in builder.layers
-        assert "fuel_model" in builder.layers
+            assert "elevation" in builder.layers
+            assert "slope" in builder.layers
+            assert "aspect" in builder.layers
 
-    def test_layer_shape_validation(self):
-        """Test that layers with wrong shape are rejected."""
+    def test_add_fuel_model(self):
+        """Test adding fuel model layer."""
         from src.spread.landscape_builder import LandscapeBuilder
 
-        bounds = (0, 0, 27000, 27000)
-        builder = LandscapeBuilder(bounds=bounds, resolution=270)
+        nrows, ncols = 100, 100
+        bounds = (0, 0, ncols * 30, nrows * 30)
 
-        # Wrong shape
-        wrong_shape = np.random.rand(50, 50)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fuel_path = Path(tmpdir) / "fuel.tif"
+            fuel = np.random.randint(1, 14, size=(nrows, ncols)).astype(np.int16)
+            _write_raster(fuel_path, fuel, bounds, 30)
 
-        with pytest.raises(ValueError):
-            builder.add_layer("elevation", wrong_shape)
+            builder = LandscapeBuilder(bounds=bounds, resolution=30)
+            builder.add_fuel_model(fuel_path)
+
+            assert "fuel_model" in builder.layers
 
     def test_build_requires_layers(self):
         """Test that build fails without required layers."""
         from src.spread.landscape_builder import LandscapeBuilder
 
-        bounds = (0, 0, 27000, 27000)
-        builder = LandscapeBuilder(bounds=bounds, resolution=270)
-
-        # Add only some layers
-        elevation = np.random.rand(100, 100) * 1000
-        builder.add_layer("elevation", elevation)
+        nrows, ncols = 100, 100
+        bounds = (0, 0, ncols * 30, nrows * 30)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            output_path = Path(tmpdir) / "test.lcp"
+            dem_path = Path(tmpdir) / "dem.tif"
+            elevation = (np.random.rand(nrows, ncols) * 1000).astype(np.float32)
+            _write_raster(dem_path, elevation, bounds, 30)
 
+            builder = LandscapeBuilder(bounds=bounds, resolution=30)
+            builder.add_dem(dem_path)
+
+            output_path = Path(tmpdir) / "test.lcp"
             with pytest.raises(ValueError) as excinfo:
                 builder.build(output_path)
-
             assert "Missing required layers" in str(excinfo.value)
 
     def test_build_lcp_file(self):
         """Test building complete LCP file."""
         from src.spread.landscape_builder import LandscapeBuilder
 
-        bounds = (0, 0, 27000, 27000)
-        builder = LandscapeBuilder(bounds=bounds, resolution=270)
-
-        # Add all required layers
         nrows, ncols = 100, 100
-        builder.add_layer("elevation", np.random.rand(nrows, ncols) * 1000 + 500)
-        builder.add_layer("slope", np.random.rand(nrows, ncols) * 45)
-        builder.add_layer("aspect", np.random.rand(nrows, ncols) * 360)
-        builder.add_layer("fuel_model", np.random.randint(1, 14, size=(nrows, ncols)))
+        bounds = (0, 0, ncols * 30, nrows * 30)
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            dem_path = Path(tmpdir) / "dem.tif"
+            fuel_path = Path(tmpdir) / "fuel.tif"
+
+            elevation = (np.random.rand(nrows, ncols) * 1000 + 500).astype(np.float32)
+            fuel = np.random.randint(1, 14, size=(nrows, ncols)).astype(np.int16)
+
+            _write_raster(dem_path, elevation, bounds, 30)
+            _write_raster(fuel_path, fuel, bounds, 30)
+
+            builder = LandscapeBuilder(bounds=bounds, resolution=30)
+            builder.add_dem(dem_path)
+            builder.add_fuel_model(fuel_path)
+
             output_path = Path(tmpdir) / "test.lcp"
             result = builder.build(output_path)
 
@@ -198,8 +221,8 @@ class TestFuelModels:
         """Test Scott/Burgan to Anderson 13 conversion."""
         from src.spread.landscape_builder import LandscapeBuilder
 
-        bounds = (0, 0, 2700, 2700)
-        builder = LandscapeBuilder(bounds=bounds, resolution=270)
+        bounds = (0, 0, 120, 120)  # 4x4 cells at 30m
+        builder = LandscapeBuilder(bounds=bounds, resolution=30)
 
         # Create Scott/Burgan fuel array
         sb40_fuel = np.array([

@@ -116,7 +116,10 @@ def main():
         before = len(indices)
         indices = [
             i for i in indices
-            if not (output_dir / f"fire_{i:04d}").exists()
+            if not (
+                (output_dir / f"fire_{i:04d}" / "burn_probability.tif").exists()
+                or (output_dir / f"fire_{i:04d}" / "burn_probability_aggregate.tif").exists()
+            )
         ]
         logger.info(f"Skipping {before - len(indices)} already-completed fires")
 

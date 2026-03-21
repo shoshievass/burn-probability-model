@@ -22,7 +22,7 @@ def test_flammap(
     ignition_lon: float = -122.8,
     wind_speed: float = 10.0,
     wind_direction: float = 270.0,
-    duration_minutes: int = 480,
+    duration_minutes: int = 2880,
     output_dir: Path = None,
 ):
     """
@@ -200,9 +200,9 @@ def create_synthetic_landscape(output_dir: Path) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Creating synthetic landscape for testing...")
 
-    # Create a 100x100 cell landscape at 270m resolution
+    # Create a 100x100 cell landscape at 30m resolution
     nrows, ncols = 100, 100
-    resolution = 270
+    resolution = 30
 
     # Bounds (arbitrary but in California Albers range)
     minx, miny = -200000, 50000
@@ -296,7 +296,7 @@ def main():
     parser.add_argument(
         "--duration",
         type=int,
-        default=480,
+        default=2880,
         help="Simulation duration (minutes)",
     )
     parser.add_argument(

@@ -8,16 +8,17 @@ This document provides a detailed comparison between the **burn_probs** model (t
 
 | Dimension | burn_probs | FSim (Riley et al. 2025) | Open Climate Risk (OCR) |
 |-----------|-----------|--------------------------|------------------------|
-| **Core approach** | Independent Monte Carlo simulation | Federal Monte Carlo simulation (gold standard) | Post-processing of FSim + WRC federal products |
-| **Fire spread** | Rothermel surface fire (cellular automaton) | Rothermel surface + crown fire (MTT algorithm) | Wind-informed spatial blurring (no fire physics) |
-| **Burn probability** | Self-generated | Self-generated | Ingested from Riley et al. 2025 (FSim) |
+| **Core approach** | Conditional Monte Carlo simulation (per-ignition) | Federal Monte Carlo simulation (gold standard) | Post-processing of FSim + WRC federal products |
+| **Fire spread** | Native Rothermel surface fire (cellular automaton, 30m) | Rothermel surface + crown fire (MTT algorithm) | Wind-informed spatial blurring (no fire physics) |
+| **Burn probability** | Self-generated (per-ignition) | Self-generated | Ingested from Riley et al. 2025 (FSim) |
 | **Fire intensity** | Not output | 6 flame-length probability classes | Inherited via cRPS (Scott et al. 2024) |
 | **Geographic scope** | California (Sonoma pilot) | CONUS (134 FPUs) | CONUS (156M buildings) |
-| **Resolution** | 270m | 270m nationally, 90-120m regional | 30m raster (BP upscaled from 270m) |
+| **Resolution** | 30m (native LANDFIRE) | 270m nationally, 90-120m regional | 30m raster (BP upscaled from 270m) |
 | **Building data** | OSM via Overpass API | N/A (raster only) | Overture Maps Foundation |
-| **Risk metric** | Annual burn probability (0-1) | BP + flame-length probabilities | RPS = BP x cRPS (categorical 0-10 scale) |
-| **Weather** | GridMET (4km daily, empirical sampling) | Synthetic autoregressive ERC (10k-50k years) | CONUS404 (4km hourly, wind direction only) |
-| **Ignition modeling** | Random Forest (all fires) | Logistic regression on ERC (large fires only) | None |
+| **Risk metric** | Per-ignition burn probability (0-1) | BP + flame-length probabilities | RPS = BP x cRPS (categorical 0-10 scale) |
+| **Weather** | GridMET (4km daily, temperature-conditioned empirical sequences) | Synthetic autoregressive ERC (10k-50k years) | CONUS404 (4km hourly, wind direction only) |
+| **Ignition modeling** | Realized WFIGS ignition points (conditional model) | Logistic regression on ERC (large fires only) | None |
+| **Fuel moisture** | Physics-based EMC (Simard 1968) + ERC-driven live fuel | Embedded in synthetic weather + fuel moisture models | N/A |
 | **Suppression** | None | Statistical perimeter-trimming | N/A |
 | **Crown fire** | None | Van Wagner + Rothermel crown models | N/A |
 | **Calibration** | Scalar factor (observed/predicted) | Iterative (fire size dist. + mean BP) | None (inherits FSim) |
@@ -27,11 +28,13 @@ This document provides a detailed comparison between the **burn_probs** model (t
 
 ## 1. Philosophical Approach
 
-### burn_probs: Simulation from First Principles
+### burn_probs: Conditional Simulation from First Principles
 
-burn_probs is a **process-based model** that simulates individual fire events from ignition through spread. It samples weather conditions, generates ignition locations, runs physics-based fire spread (Rothermel equations on a cellular automaton), and accumulates thousands of simulated fires to derive burn probability. This is analogous to the USFS's FSim (Fire Simulator) approach but implemented independently.
+burn_probs is a **conditional process-based model** that, given realized fire ignition events (from NIFC WFIGS), simulates fire spread under many weather scenarios to estimate the probability each parcel burns. It uses a native implementation of the Rothermel (1972) spread equations with physics-based fuel moisture estimation, temperature-conditioned weather sequences from GridMET, and time-varying wind during multi-hour simulations — all on a 30m cellular automaton at native LANDFIRE resolution.
 
-Key implication: the model can be re-parameterized for novel conditions (different fuel treatments, climate scenarios, land use changes) without depending on external datasets for its core predictions.
+The per-ignition architecture outputs sparse `(ignition_id, parcel_id, burn_probability)` tables, enabling risk attribution to specific fire events. This is analogous in physics to the USFS's FSim but differs architecturally: burn_probs conditions on observed ignitions rather than generating stochastic ignitions.
+
+Key implication: the model can be re-parameterized for novel conditions (different fuel treatments, climate scenarios, land use changes) without depending on external datasets for its core predictions. The conditional approach allows direct validation against known fire outcomes.
 
 ### OCR: Assembly and Enhancement of Federal Products
 
@@ -65,7 +68,7 @@ FSim generates synthetic weather using an **autoregressive time-series model** o
 
 This produces **10,000 to 50,000 synthetic "years"** of daily weather per simulation unit, far exceeding the historical record length. The synthetic weather preserves temporal autocorrelation (multi-day drought sequences, sustained wind events) while exploring the full statistical range of possible conditions.
 
-**Comparison to burn_probs:** burn_probs samples actual historical days from GridMET (preserving exact covariance but limited to ~2,250 observed fire-season days across 15 years). FSim generates synthetic weather that can explore conditions not yet observed in the historical record, at the cost of assuming stationarity in weather statistics.
+**Comparison to burn_probs:** burn_probs samples actual historical days from GridMET (preserving exact covariance but limited to ~2,250 observed fire-season days across 15 years). Weather is drawn as **temperature-conditioned sequences**: the first period is sampled uniformly from fire-season days, and each subsequent 6-hour period is drawn from days whose max temperature is within ±10°F of the previous period, so wind speed and direction vary naturally while temperature stays realistic. This preserves multi-period weather coherence (e.g., sustained heat during Diablo wind events) without generating synthetic data. FSim generates fully synthetic weather that can explore conditions not yet observed in the historical record, at the cost of assuming stationarity in weather statistics.
 
 ### 2.3 FSim Ignition Modeling
 
@@ -76,7 +79,7 @@ FSim models daily large-fire ignition probability using a **logistic regression*
 - Ignition locations are placed stochastically across the landscape based on historical fire occurrence density
 - There is **no contagion among fires** -- each fire is simulated independently
 
-**Comparison to burn_probs:** burn_probs uses a Random Forest classifier trained on actual ignition locations with landscape and weather features (AUC 0.96), generating spatially explicit ignition probability grids. FSim uses a simpler logistic regression on ERC alone for ignition *timing*, with spatial placement based on historical fire occurrence density. burn_probs models all fires; FSim focuses on large fires only. However, FSim's ignition model is calibrated across decades of data within each Fire Planning Unit (FPU), while burn_probs' Random Forest has been validated only for Sonoma County.
+**Comparison to burn_probs:** burn_probs takes a fundamentally different approach — it does not predict ignitions at all. Instead, it uses **realized ignition points** from the NIFC WFIGS Incident Locations service (actual point-of-origin coordinates reported during incident management). The model conditions on these known ignitions and asks "given this fire started here, what is the probability each parcel burns?" This conditional approach enables direct validation against the actual fire perimeters from those ignitions. FSim, by contrast, must generate stochastic ignitions to explore the full space of possible fire events across 10,000+ simulated years.
 
 ### 2.4 FSim Fire Growth: Minimum Travel Time (MTT) Algorithm
 
@@ -93,14 +96,17 @@ FSim uses the **Minimum Travel Time** algorithm (Finney 2002) rather than a cell
 
 | Aspect | burn_probs | FSim |
 |--------|-----------|------|
-| **Growth algorithm** | Cellular automaton (8-connected grid) | Minimum Travel Time (Huygens wavelets) |
-| **Duration** | Fixed 8 hours per fire | Multi-day (until suppressed or weather changes) |
-| **Weather variability** | Constant during 8-hr simulation | Changes daily during fire lifetime |
+| **Growth algorithm** | Cellular automaton (8-connected grid, 30m) | Minimum Travel Time (Huygens wavelets, 270m) |
+| **Rothermel implementation** | Native Python (full two-category weighting, dynamic herb transfer) | Compiled C++ (within FlamMap/FSim framework) |
+| **Duration** | 48 hours default (configurable) | Multi-day (until suppressed or weather changes) |
+| **Weather variability** | Time-varying: changes every 6 hours via temperature-conditioned sequences | Changes daily during fire lifetime |
+| **Fuel moisture** | Physics-based EMC (Simard 1968) recomputed per weather period | Embedded in FlamMap fuel moisture conditioning |
 | **Crown fire** | Not modeled | Van Wagner/Rothermel crown fire models |
-| **Fire size range** | Limited by 8-hr cap | Produces realistic large-fire size distributions |
+| **Fire size range** | 48-hr simulations produce moderate-to-large fires | Produces realistic large-fire size distributions |
 | **Spotting** | Not modeled | Not modeled in base FSim |
+| **Resolution** | 30m (native LANDFIRE) | 270m nationally, 90-120m regional |
 
-The MTT algorithm is more computationally sophisticated than a cellular automaton and produces smoother, more realistic fire perimeters. The multi-day burn duration is critical: real large fires in California (Camp Fire, Tubbs Fire, Dixie Fire) burned for days to weeks. burn_probs' 8-hour cap means it systematically underestimates the size and probability of large fire events.
+The MTT algorithm is more computationally sophisticated than a cellular automaton and produces smoother, more realistic fire perimeters. burn_probs' 48-hour default duration (up from a previous 8-hour cap) substantially closes the gap with FSim's multi-day capability, though FSim still has the advantage of weather-dependent fire termination and suppression modeling. The 30m resolution in burn_probs resolves fine-scale terrain features (narrow canyons, ridgelines, fuel mosaics) that are smoothed at FSim's 270m national resolution.
 
 ### 2.5 FSim Suppression Modeling
 
@@ -205,11 +211,11 @@ OCR's wind-informed blurring effectively extends risk into indirectly exposed ar
 ### 3.6 Comparison to burn_probs
 
 burn_probs does not compute fire intensity, flame length, or structural loss. It outputs only burn probability. To achieve equivalent actuarial utility, burn_probs would need to:
-1. Output flame-length or fireline intensity per simulation (feasible from Rothermel equations but not currently implemented)
+1. Output flame-length or fireline intensity per simulation (feasible — the native Rothermel implementation already computes the reaction intensity and wind/slope factors needed for Byram's fireline intensity)
 2. Apply a structure response function to convert intensity to expected loss
 3. Combine probability and loss into an expected annual loss metric
 
-This is a significant methodological gap, though the underlying physics (Rothermel equations) already compute the flame length -- it is simply not captured in the current output.
+This is a significant methodological gap, though the native Rothermel implementation computes all the intermediate quantities needed for flame length — it is a matter of capturing and outputting them rather than fundamental new physics.
 
 ---
 
@@ -219,28 +225,32 @@ The burn probability in OCR ultimately originates from FSim. Comparing all three
 
 | Component | burn_probs | FSim (Riley et al. 2025) | OCR |
 |-----------|-----------|--------------------------|-----|
-| **Approach** | Independent Monte Carlo simulation | Monte Carlo simulation (federal standard) | Post-processing of FSim output |
-| **Spread model** | Rothermel surface fire (cellular automaton) | Rothermel surface + crown fire (MTT algorithm) | No fire simulation; directional spatial blurring |
-| **Weather** | GridMET daily samples (~2,250 days) | Synthetic autoregressive ERC time series (10k-50k years) | CONUS404 hourly (wind direction analysis only) |
-| **Ignition** | Random Forest on landscape + weather features | Logistic regression on ERC (large fires only, >80th percentile ERC) | None |
-| **Fire duration** | Fixed 8 hours | Multi-day (weather-dependent, with suppression) | N/A |
+| **Approach** | Conditional Monte Carlo simulation (per-ignition) | Monte Carlo simulation (federal standard) | Post-processing of FSim output |
+| **Spread model** | Native Rothermel surface fire (cellular automaton, 30m) | Rothermel surface + crown fire (MTT algorithm, 270m) | No fire simulation; directional spatial blurring |
+| **Rothermel implementation** | Native Python: two-category fuel weighting, dynamic herb transfer, physics-based EMC | Compiled C++ within FlamMap framework | N/A |
+| **Weather** | GridMET empirical sequences (~2,250 fire-season days, temperature-conditioned 6-hr periods) | Synthetic autoregressive ERC time series (10k-50k years) | CONUS404 hourly (wind direction analysis only) |
+| **Ignition** | Realized WFIGS ignition points (conditional model) | Logistic regression on ERC (large fires only, >80th percentile ERC) | None |
+| **Fire duration** | 48 hours default (configurable, time-varying weather) | Multi-day (weather-dependent, with suppression) | N/A |
+| **Fuel moisture** | Physics-based EMC (Simard 1968), recomputed per 6-hr weather period | Embedded in synthetic weather conditioning | N/A |
 | **Suppression** | None | Statistical perimeter-trimming model | N/A |
 | **Crown fire** | None | Van Wagner/Rothermel crown fire models | N/A |
 | **Calibration** | Single scalar factor (observed / predicted annual rate) | Iterative: match fire size distribution slope + mean annual BP | None (inherits FSim calibration) |
-| **Iterations** | 1,000-10,000 | 10,000-50,000 per simulation unit | N/A |
-| **Resolution** | 270m (EPSG:3310) | 270m nationally, 90-120m regional (EPSG:4326) | 30m (EPSG:4326, upscaled from 270m BP) |
+| **Iterations** | 100-10,000 weather draws per ignition | 10,000-50,000 per simulation unit | N/A |
+| **Resolution** | 30m (EPSG:3310, native LANDFIRE) | 270m nationally, 90-120m regional (EPSG:4326) | 30m (EPSG:4326, upscaled from 270m BP) |
 | **Scope** | California (Sonoma pilot) | CONUS (134 FPUs / pyromes) | CONUS (799 spatial chunks) |
-| **Fire intensity output** | None | 6 flame-length probability classes | Inherited via cRPS |
+| **Fire intensity output** | None (intermediates available from native Rothermel) | 6 flame-length probability classes | Inherited via cRPS |
 
 ### burn_probs Method
 
-1. Sample weather scenario (from GridMET historical fire-season days or hardcoded defaults)
-2. Compute ignition probability grid (base rate x ERC factor)
-3. Sample ignition locations via Poisson process
-4. Simulate fire spread for 8 hours (96 x 5-min timesteps) using Rothermel spread equations on an 8-connected cellular automaton
-5. Accumulate burned cell counts across 1,000-10,000 iterations
-6. Divide by number of iterations to get raw burn probability
-7. Apply calibration factor (predicted vs. observed annual burn rate from historical fire perimeters)
+1. Take realized ignition point from WFIGS (actual point-of-origin, validated for burnability at 30m LANDFIRE resolution)
+2. Sample a temperature-conditioned weather sequence from GridMET fire-season days (6-hour periods over 48 hours)
+3. Compute fuel moistures per weather period using Simard (1968) EMC model + ERC-driven live fuel curing
+4. Simulate fire spread using native Rothermel equations on a 30m 8-connected cellular automaton with time-varying wind and fuel moisture
+5. Repeat for N weather draws (100–10,000 per ignition), accumulating burn counts
+6. Compute per-ignition burn probability: `burn_prob = burn_counts / N`
+7. Aggregate to parcels in-memory (pre-filtered to burned area bounding box)
+8. Store sparse `(ignition_id, parcel_id, burn_probability)` rows
+9. Optionally accumulate into aggregate raster and apply calibration factor
 
 ### FSim Method (Upstream of OCR)
 
@@ -262,19 +272,19 @@ The burn probability in OCR ultimately originates from FSim. Comparing all three
 
 ### Why This Matters
 
-burn_probs and FSim are methodological siblings -- both are Monte Carlo fire simulators built on Rothermel spread equations. The key differences are in sophistication: FSim has synthetic weather generation (exploring weather space far beyond the historical record), multi-day fire duration, crown fire modeling, suppression modeling, and rigorous multi-metric calibration. burn_probs is simpler but independently controllable and transparent.
+burn_probs and FSim are methodological siblings -- both are Monte Carlo fire simulators built on Rothermel spread equations. The key differences are in sophistication and architecture: FSim has synthetic weather generation (exploring weather space far beyond the historical record), multi-day fire duration with suppression modeling, crown fire modeling, and rigorous multi-metric calibration. burn_probs conditions on realized ignitions (enabling direct validation), uses a native Rothermel implementation with physics-based fuel moisture, runs at 30m resolution (9× finer than FSim nationally), and supports time-varying weather during 48-hour simulations.
 
 OCR is a fundamentally different kind of system. It does not simulate fires at all; it spatially redistributes the FSim-derived burn probability using wind-informed filters. OCR's contribution is extending risk estimates into developed areas where FSim assigns zero probability (since FSim treats urban fuel types as non-burnable), and combining BP with cRPS for a more actuarially useful risk metric.
 
-burn_probs' 270m resolution matches FSim's national resolution. OCR's 30m output resolution comes from the 30m cRPS layer (Scott et al. 2024), not from a finer burn probability simulation -- the underlying BP is still 270m, upscaled.
+burn_probs now runs at **30m native LANDFIRE resolution**, finer than FSim's 270m national product. OCR's 30m output resolution comes from the 30m cRPS layer (Scott et al. 2024), not from a finer burn probability simulation -- the underlying BP is still 270m, upscaled. burn_probs' 30m burn probability is genuinely computed at 30m, resolving fine-scale terrain and fuel heterogeneity.
 
 ---
 
 ## 5. Risk Metric
 
-### burn_probs: Raw Burn Probability
+### burn_probs: Per-Ignition Conditional Burn Probability
 
-Output is annual burn probability (0-1 continuous), aggregated to parcels via zonal statistics (mean, max, min, std, median). Optional Bayesian confidence intervals via beta distribution (Jeffreys prior). The metric answers: *"What is the probability this location burns in a given year?"*
+Primary output is per-ignition burn probability: sparse `(ignition_id, parcel_id, burn_probability)` tables answering *"Given this specific fire started, what is the probability this parcel burns?"* Secondary output is aggregate burn probability (0-1 continuous) aggregated to parcels via zonal statistics (mean, max, min, std, median). Optional Bayesian confidence intervals via beta distribution (Jeffreys prior).
 
 ### OCR: Risk to Potential Structures (RPS)
 
@@ -286,7 +296,7 @@ The metric answers: *"What is the expected annual loss to a hypothetical structu
 
 ### Why This Matters
 
-burn_probs provides a single-dimension estimate (probability of burning) while OCR provides a two-dimensional estimate (probability x consequence). For insurance pricing, the OCR approach is theoretically more useful because a high-probability, low-intensity grass fire is very different from a low-probability, high-intensity crown fire for structure loss. However, burn_probs does output the dominant fuel model per parcel, which could serve as a proxy for fire intensity.
+burn_probs provides a single-dimension estimate (probability of burning) disaggregated by ignition source, while OCR provides a two-dimensional estimate (probability x consequence) as an aggregate score. For insurance pricing, the OCR approach is theoretically more useful because a high-probability, low-intensity grass fire is very different from a low-probability, high-intensity crown fire for structure loss. However, burn_probs' native Rothermel implementation computes the intermediate quantities (reaction intensity, wind/slope factors) needed for Byram's fireline intensity and flame length — extending the output to include fire intensity is an engineering task rather than a fundamental limitation. burn_probs' per-ignition architecture also enables risk attribution ("which specific fires threaten this parcel?"), which OCR's aggregate score cannot provide.
 
 ---
 
@@ -296,12 +306,12 @@ burn_probs provides a single-dimension estimate (probability of burning) while O
 
 | Attribute | burn_probs | OCR |
 |-----------|-----------|-----|
-| **Source** | Self-generated via Monte Carlo simulation | Riley et al. 2025 (USFS FSim) |
-| **Native resolution** | 270m | 270m (upscaled to 30m) |
+| **Source** | Self-generated via conditional Monte Carlo simulation | Riley et al. 2025 (USFS FSim) |
+| **Native resolution** | 30m (native LANDFIRE) | 270m (upscaled to 30m) |
 | **Time periods** | Current conditions (calibrated 2015-2022) | ~2011 climate conditions; ~2047 projected |
-| **Fuel models** | LANDFIRE FBFM40 (Scott & Burgan 40) | Embedded in FSim (same LANDFIRE origin) |
+| **Fuel models** | LANDFIRE FBFM40 (Scott & Burgan 40), native fuel parameter database | Embedded in FSim (same LANDFIRE origin) |
 
-Both ultimately trace back to LANDFIRE fuel models and Rothermel-family spread equations, but burn_probs runs its own simulation while OCR uses the USFS's pre-computed result.
+Both ultimately trace back to LANDFIRE fuel models and Rothermel-family spread equations, but burn_probs runs its own simulation at native 30m resolution while OCR uses the USFS's pre-computed 270m result upscaled to 30m.
 
 ### 4.2 Weather / Climate Data
 
@@ -309,17 +319,17 @@ Both ultimately trace back to LANDFIRE fuel models and Rothermel-family spread e
 |-----------|-----------|-----|
 | **Dataset** | GridMET (U. Idaho) | CONUS404 / Rasmussen et al. 2023 (NCAR-USGS) |
 | **Resolution** | 4km daily | 4km hourly |
-| **Variables used** | Temp, RH, wind speed/dir, ERC, fuel moisture | Wind speed, wind direction (for FFWI calculation) |
-| **Time period** | 1979-present (fire season June-Oct) | 1979-2022 |
-| **Usage** | Drives fire spread simulation directly (wind, moisture affect spread rate) | Identifies fire-weather conditions (99th percentile FFWI) to determine directional wind patterns for blurring |
+| **Variables used** | Temp, RH, wind speed/dir, ERC → fuel moisture (physics-based EMC) | Wind speed, wind direction (for FFWI calculation) |
+| **Time period** | 2010-2024 (fire season June-Oct) | 1979-2022 |
+| **Usage** | Drives fire spread directly: weather → fuel moisture (Simard EMC) → Rothermel spread rate. Time-varying 6-hr periods with temperature-conditioned sequencing | Identifies fire-weather conditions (99th percentile FFWI) to determine directional wind patterns for blurring |
 
-GridMET is an observational gridded product; CONUS404 is a dynamically downscaled reanalysis. Both are 4km but CONUS404 has hourly temporal resolution enabling identification of specific fire-weather episodes. burn_probs uses weather to directly modulate fire spread rates in each simulation. OCR uses weather only to characterize the *direction* fire would spread under extreme conditions, not to drive a physical spread model.
+GridMET is an observational gridded product; CONUS404 is a dynamically downscaled reanalysis. Both are 4km but CONUS404 has hourly temporal resolution enabling identification of specific fire-weather episodes. burn_probs uses weather to directly modulate fire spread rates in each simulation, with weather changing every 6 hours and fuel moisture recomputed per period using the Simard (1968) equilibrium moisture content model. OCR uses weather only to characterize the *direction* fire would spread under extreme conditions, not to drive a physical spread model.
 
 ### 4.3 Conditional Risk / Fire Intensity
 
 | Attribute | burn_probs | OCR |
 |-----------|-----------|-----|
-| **Fire intensity** | Implicit in fuel model spread rates (no explicit flame length/intensity output) | Scott et al. 2024 cRPS at 30m (explicit conditional loss values) |
+| **Fire intensity** | Implicit in native Rothermel intermediates (no explicit flame length output, but reaction intensity is computed) | Scott et al. 2024 cRPS at 30m (explicit conditional loss values) |
 | **Structure vulnerability** | Not modeled | Implicit in cRPS (hypothetical "potential structure") |
 
 This is a significant gap in burn_probs. The model computes whether a cell burns but not the fire intensity or expected structural damage. OCR leverages the 30m cRPS product which encodes the expected percentage loss to a structure conditional on burning, accounting for flame length, fire type (surface vs. crown), and ember exposure.
@@ -330,7 +340,7 @@ This is a significant gap in burn_probs. The model computes whether a cell burns
 |-----------|-----------|-----|
 | **Source** | OpenStreetMap via Overpass API | Overture Maps Foundation |
 | **Coverage** | Sonoma County: 464k buildings | CONUS: 156M buildings |
-| **Method** | Centroid-based zonal statistics from 270m raster | Centroid sampling from 30m raster |
+| **Method** | In-memory zonal statistics from 30m raster (per-ignition bounding box pre-filter) | Centroid sampling from 30m raster |
 | **Underlying data** | OSM contributors | Composite of OSM, Esri, Microsoft ML Footprints, Google Open Buildings, USGS 3DEP |
 
 Overture Maps is a superset that includes OSM plus several other sources, likely providing more complete coverage especially in rural areas where OSM may have gaps.
@@ -340,10 +350,10 @@ Overture Maps is a superset that includes OSM plus several other sources, likely
 | Attribute | burn_probs | OCR |
 |-----------|-----------|-----|
 | **Source** | CAL FIRE FRAP (data.ca.gov) | US historical fire perimeters (for benchmarking only) |
-| **Usage** | Training ignition model, calibrating burn probability, validation | Benchmarking BP estimates against 70+ years of burn history |
-| **Time period** | 2010-2022 (training); 2015-2022 (validation) | Full historical record |
+| **Usage** | Matching WFIGS ignition points to perimeters, calibrating burn probability, holdout validation | Benchmarking BP estimates against 70+ years of burn history |
+| **Time period** | 2015-2022 (simulation + validation) | Full historical record |
 
-burn_probs uses fire history for three purposes (ignition model training, calibration, validation). OCR uses it only for post-hoc benchmarking since it doesn't generate its own burn probability.
+burn_probs uses fire perimeters for three purposes (ignition-to-perimeter matching, calibration, holdout validation). OCR uses fire history only for post-hoc benchmarking since it doesn't generate its own burn probability.
 
 ### 4.6 Terrain
 
@@ -351,26 +361,26 @@ burn_probs uses fire history for three purposes (ignition model training, calibr
 |-----------|-----------|-----|
 | **Source** | USGS 3DEP (10m native) | Not directly used (embedded in upstream FSim/cRPS) |
 | **Products** | DEM, slope, aspect, TPI | N/A |
-| **Usage** | Slope/aspect affect fire spread rates; features for ignition model | Terrain effects already captured in Riley et al. burn probability |
+| **Usage** | Slope/aspect affect Rothermel spread rates at 30m (full slope factor: `5.275 β^{-0.3} tan²(slope)`); terrain auto-derived from DEM | Terrain effects already captured in Riley et al. burn probability |
 
 ### 4.7 Fuel Models
 
 | Attribute | burn_probs | OCR |
 |-----------|-----------|-----|
 | **Source** | LANDFIRE FBFM40, canopy cover/height/base height/bulk density | Not directly used (embedded in upstream FSim/cRPS) |
-| **Usage** | Drives Rothermel spread rates; determines burnability; features for ignition model | Fuel effects already captured in Riley et al. burn probability and Scott et al. cRPS |
+| **Usage** | Native fuel parameter database (Scott & Burgan 40 + Anderson 13): loading by size class, SAV ratios, heat content, moisture of extinction → drives Rothermel spread rates; determines burnability | Fuel effects already captured in Riley et al. burn probability and Scott et al. cRPS |
 
 ---
 
 ## 7. Ignition Modeling
 
-### burn_probs: Machine Learning Ignition Model
+### burn_probs: Realized Ignition Points (Conditional Model)
 
-- **Model:** Random Forest classifier (500 trees, max depth 15)
-- **Training data:** Actual ignition centroids (positive) + random non-fire locations (negative, 1:4 ratio)
-- **Features:** Terrain (elevation, slope, aspect, TPI), vegetation (fuel model, canopy), weather (temp, RH, wind, ERC), temporal (day of year, season)
-- **Performance:** AUC-ROC 0.96, top feature = fuel model (28.6%)
-- **Usage:** Generates ignition probability grids for Monte Carlo sampling
+- **Source:** NIFC WFIGS Incident Locations — actual point-of-origin coordinates reported during incident management
+- **Coverage:** ~103,000 California records, substantive coverage from 2014 to present
+- **Matching:** WFIGS points matched to CAL FIRE FRAP perimeters by IrwinID (2022+) or fire name + year (older fires); unmatched fires fall back to perimeter centroids
+- **Burnability validation:** All ignition coordinates validated against the 30m native LANDFIRE FBFM40 raster; non-burnable ignition points relocated to nearest burnable cell via expanding-ring search
+- **Usage:** Ignitions are taken as given inputs, not predicted — the model answers *"Given this fire started here, what burns?"*
 
 ### FSim (Upstream of OCR): Logistic Regression on ERC
 
@@ -388,27 +398,32 @@ OCR does not model ignitions. The ignition process is already embedded in the Ri
 
 | Aspect | burn_probs | FSim | OCR |
 |--------|-----------|------|-----|
-| **Model type** | Random Forest (500 trees) | Logistic regression on ERC | None |
-| **Fire types** | All fires | Large fires only (top 3-5%) | N/A |
-| **Features** | 10+ (terrain, fuel, weather, temporal) | ERC only (for timing); historical density (for location) | N/A |
-| **Spatial precision** | Grid-cell level probability | Regional density-based placement | N/A |
-| **Interpretability** | Feature importance (fuel model = 28.6%) | Simple ERC threshold | N/A |
+| **Ignition source** | Realized WFIGS points (observed) | Stochastic placement (logistic regression on ERC) | None (inherited from FSim) |
+| **Fire types** | All fires with WFIGS point-of-origin data | Large fires only (top 3-5%) | N/A |
+| **Spatial precision** | Exact point-of-origin (validated at 30m) | Regional density-based placement | N/A |
+| **Conditioning** | Conditional on known ignitions | Unconditional (samples ignition timing + location) | N/A |
+| **Validation** | Direct comparison to actual fire perimeters from same ignition | Statistical comparison to historical fire distributions | Cross-dataset concordance |
 
-burn_probs' explicit ignition model allows investigation of ignition drivers and scenario analysis (e.g., "What if ignitions near power lines doubled?"). FSim's simpler approach is well-validated at national scale but cannot isolate individual ignition drivers. OCR inherits FSim's ignition model as a black box.
+burn_probs' conditional approach (using realized ignitions) enables direct validation: "did the simulated fire from this ignition match the actual fire perimeter?" This is a strong validation framework but limits the model to retrospective analysis and known ignition scenarios. FSim's stochastic ignition approach explores the full space of possible fire events, producing true annual burn probabilities that account for ignition uncertainty. For prospective risk assessment, the two approaches are complementary: FSim captures "where might fires start?" while burn_probs captures "if a fire starts here, what burns?"
 
 ---
 
 ## 8. Fire Spread Modeling
 
-### burn_probs: Rothermel Cellular Automaton
+### burn_probs: Native Rothermel Cellular Automaton
 
-- **Physics:** Rothermel (1972) surface fire spread equations
-- **Algorithm:** Cellular automaton on 270m grid, 8-connected neighbors
-- **Duration:** 8 hours per simulation (96 x 5-min timesteps)
-- **Modifiers:** Wind (elliptical shape, LB ratio up to 8x), slope (up to 10x uphill), fuel model (base rate lookup)
+- **Physics:** Full Rothermel (1972) surface fire spread equations — native Python implementation with two-category (dead + live) fuel weighting, dynamic herb transfer per Scott & Burgan (2005)
+- **Fuel parameters:** Complete Scott & Burgan 40 and Anderson 13 fuel model database (loading by size class, SAV ratios, heat content, moisture of extinction)
+- **Fuel moisture:** Physics-based equilibrium moisture content (Simard 1968) computed from temperature and relative humidity; 1hr/10hr/100hr dead fuels from EMC with time-lag offsets; live herbaceous tied to ERC (Energy Release Component); live woody slowly varying
+- **Algorithm:** Cellular automaton on 30m grid (native LANDFIRE), 8-connected neighbors, active frontier tracking with stalled detection
+- **Duration:** 48 hours default (configurable), with adaptive internal timesteps
+- **Weather:** Time-varying: changes every 6 hours via temperature-conditioned sequences from GridMET; fuel moisture recomputed per weather period
+- **Wind:** Anderson (1983) elliptical fire shape, length-to-breadth ratio, wind adjustment factor (Andrews 2012) from 20-ft to midflame wind
+- **Slope:** Full Rothermel slope factor: `φ_s = 5.275 β^{-0.3} tan²(slope)`, capped at 80°
 - **Crown fire:** Not modeled
 - **Non-burnable:** Fuel codes 91-99 (urban, water, agriculture, barren)
-- **Limitations:** No spotting/ember transport, no suppression, fixed weather during each 8-hr simulation
+- **Windowed loading:** For large rasters, loads only a 100km buffer around ignition point to reduce memory
+- **Limitations:** No spotting/ember transport, no suppression, no crown fire
 
 ### FSim (Upstream of OCR): Minimum Travel Time with Crown Fire
 
@@ -433,15 +448,15 @@ burn_probs' explicit ignition model allows investigation of ignition drivers and
 
 Three very different approaches to fire spread sit in this comparison:
 
-1. **FSim** is the gold standard for large-fire simulation in the US, with multi-day fire growth, crown fire physics, daily weather variation, and suppression modeling. Its MTT algorithm produces smoother, more realistic fire perimeters than cellular automata.
+1. **FSim** is the gold standard for large-fire simulation in the US, with multi-day fire growth, crown fire physics, daily weather variation, and suppression modeling. Its MTT algorithm produces smoother, more realistic fire perimeters than cellular automata. It runs at 270m resolution nationally.
 
-2. **burn_probs** implements the same core physics (Rothermel surface spread) but in a simplified form: fixed 8-hour duration, no crown fire, no suppression, constant weather. This means burn_probs systematically underestimates large fire events (California's most destructive fires burned for days to weeks) but is fully transparent and independently controllable.
+2. **burn_probs** implements the same core Rothermel physics in a native Python implementation with full two-category fuel weighting, physics-based fuel moisture, and time-varying weather (6-hour periods over 48-hour simulations). Running at 30m native LANDFIRE resolution, it resolves fine-scale terrain and fuel features that are smoothed at FSim's 270m. The remaining gaps are crown fire modeling and suppression. burn_probs is fully transparent and independently controllable — every line of physics is inspectable.
 
 3. **OCR** does not simulate fire at all. It spatially redistributes FSim's burn probability using wind-informed filters. This is computationally cheap and addresses a real limitation (extending risk into developed areas), but cannot capture terrain-driven fire behavior.
 
-The 8-hour simulation cap in burn_probs is arguably its most significant limitation relative to FSim. Historical California megafires (Camp, Tubbs, Dixie) burned for days to weeks under sustained adverse weather. FSim's multi-day simulation with daily weather changes and suppression modeling captures this; burn_probs' fixed 8-hour window cannot.
+The key remaining limitations of burn_probs relative to FSim are: (1) no crown fire modeling (significant for forests with high canopy bulk density), (2) no suppression modeling (over-predicts fire extent), and (3) fixed-duration simulations rather than weather-dependent fire termination. The 48-hour default duration substantially closes the gap with FSim's multi-day capability, and time-varying weather (with temperature-conditioned sequences) produces more realistic fire evolution than previous constant-weather approaches.
 
-However, OCR's directional blurring addresses a limitation that affects *both* burn_probs and FSim: structures in developed areas adjacent to wildlands face real fire risk even though both models treat urban fuels as non-burnable. OCR spreads this risk directionally; burn_probs partially addresses it through coarse resolution (270m cells at the WUI boundary contain both burnable and non-burnable land).
+OCR's directional blurring addresses a limitation that affects *both* burn_probs and FSim: structures in developed areas adjacent to wildlands face real fire risk even though both models treat urban fuels as non-burnable. OCR spreads this risk directionally; burn_probs' 30m resolution at the WUI boundary provides finer spatial detail than FSim's 270m but still assigns zero probability to non-burnable fuels.
 
 ---
 
@@ -492,9 +507,9 @@ OCR does not perform its own calibration. The Riley et al. 2025 burn probability
 **Metrics:**
 | Metric | Value | Notes |
 |--------|-------|-------|
-| AUC-ROC (ignition model) | 0.96 | Excellent discrimination |
+| Ignition matching | WFIGS point-of-origin, 30m burnability validation | Realized ignitions, not predicted |
 | AUC-ROC (holdout fires) | 0.87 | Good spatial prediction |
-| Calibration | Well-calibrated 5-10%; conservative at high P | Under-predicts extreme fires (8-hr simulation vs. multi-day real fires) |
+| Calibration | Well-calibrated 5-10%; conservative at high P | Under-predicts extreme fires (48-hr simulation vs. multi-week real fires) |
 | Brier Score | Reported | Lower is better |
 | Precision-Recall | Threshold-dependent | 10% threshold: 42% precision, 73% recall |
 
@@ -535,11 +550,11 @@ Notably, the moderate Kendall's Tau values in OCR's California comparison (0.15-
 
 ### burn_probs
 
-- **Parallelization:** Python multiprocessing across CPU cores (28 typical)
-- **Scaling unit:** Monte Carlo iterations divided across workers
-- **Infrastructure:** Single machine (desktop/server), 32GB RAM
-- **Processing time:** ~3 hours for Sonoma County pilot
-- **Statewide:** ~200 HPC tiles, ~800 core-hours total
+- **Parallelization:** Python multiprocessing across CPU cores (28 typical); per-ignition worker pool with clipped grid returns to avoid full-grid serialization
+- **Scaling unit:** Individual ignitions distributed across workers; each worker loads only a windowed buffer (~100km) around the ignition point
+- **Infrastructure:** Single machine (desktop/server), 32GB RAM; HPC via SLURM tiling (100km tiles with 10km buffer)
+- **Processing time:** ~3 hours for Sonoma County pilot (1,000 iterations × ~100 ignitions)
+- **Statewide:** ~200 HPC tiles, ~400 node-hours estimated (production config: 10,000 iterations)
 
 ### OCR
 
@@ -555,17 +570,33 @@ OCR is designed for cloud-native CONUS-scale processing from the ground up. burn
 
 ## 12. Output Comparison
 
-### burn_probs Output Schema (per parcel)
+### burn_probs Output Schema
+
+**Per-ignition parcel table (primary):**
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `burn_prob_mean` | float | Primary metric: annual burn probability (0-1) |
+| `ignition_id` | int/string | Fire identifier (WFIGS match) |
+| `parcel_id` | string | Parcel identifier (APN) |
+| `burn_probability` | float | P(parcel burns \| this ignition), 0-1 |
+
+**Per-ignition summary:**
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `ignition_id` | int/string | Fire identifier |
+| `mean_cells_burned` | float | Average cells burned across weather draws |
+| `parcels_affected` | int | Number of parcels with non-zero probability |
+
+**Aggregate parcel table (secondary):**
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `burn_prob_mean` | float | Aggregate burn probability (0-1) |
 | `burn_prob_max` | float | Worst-case cell in parcel |
 | `burn_prob_min` | float | Best-case cell in parcel |
 | `burn_prob_std` | float | Uncertainty within parcel |
 | `burn_prob_median` | float | Robust central tendency |
-| `burn_prob_p05` | float | 5th percentile (optional) |
-| `burn_prob_p95` | float | 95th percentile (optional) |
 | `dominant_fuel` | string | Fuel model code |
 | `fhsz` | string | Fire Hazard Severity Zone |
 | `wui_class` | string | Wildland-Urban Interface classification |
@@ -584,30 +615,35 @@ OCR is designed for cloud-native CONUS-scale processing from the ground up. burn
 | `bp_2047_riley` | float | Riley et al. projected BP |
 | `score` | int | Categorical 0-10 risk score |
 
-OCR provides both current and projected climate scenarios, plus the original upstream values for comparison. burn_probs provides richer per-parcel statistics (min/max/std/percentiles) and contextual attributes (fuel model, FHSZ, WUI class).
+OCR provides both current and projected climate scenarios, plus the original upstream values for comparison. burn_probs provides per-ignition risk attribution (which fires threaten which parcels), richer per-parcel statistics (min/max/std), and contextual attributes (fuel model, FHSZ, WUI class).
 
 ---
 
 ## 13. Strengths and Limitations Summary
 
 ### burn_probs Strengths
-- **Mechanistic transparency:** Every component (ignition, spread, weather) is explicitly modeled and inspectable
+- **Native Rothermel implementation:** Full two-category fuel weighting, dynamic herb transfer, physics-based fuel moisture — every line of physics is inspectable and modifiable, with no external binary dependencies
+- **30m native resolution:** Runs at LANDFIRE's native resolution, resolving fine-scale terrain and fuel heterogeneity that 270m products smooth over (narrow canyons, ridgelines, fuel mosaics, WUI boundaries)
+- **Per-ignition risk attribution:** Sparse `(ignition_id, parcel_id, burn_probability)` output enables tracing which fires threaten which parcels — unique among the three systems
+- **Conditional validation:** Uses realized ignitions from WFIGS, enabling direct comparison of simulated vs. actual fire perimeters (AUC-ROC 0.87)
+- **Time-varying weather:** Temperature-conditioned 6-hour weather sequences from GridMET preserve multi-period coherence (e.g., sustained heat during Diablo wind events)
+- **Physics-based fuel moisture:** Simard (1968) EMC model computes fuel moisture from weather per period; ERC-driven live fuel curing captures seasonal dynamics
 - **Scenario flexibility:** Can test fuel treatments, climate projections, or altered ignition patterns by changing inputs
-- **Direct validation:** Tests against actual fire outcomes, not just dataset agreement
 - **Uncertainty quantification:** Bayesian confidence intervals from Monte Carlo sampling
-- **Ignition modeling:** Explicit ML model for where fires start, with feature importance
-- **Independence:** Not dependent on external federal products; can be updated on any schedule
+- **Independence:** Not dependent on external federal products or compiled binaries; can be updated on any schedule
 
 ### burn_probs Limitations (Relative to FSim)
-- **Simpler fire growth:** Cellular automaton vs. FSim's MTT algorithm (less realistic perimeters)
-- **No crown fire:** Surface fire only, while FSim models crown fire initiation and spread
-- **8-hour simulation cap:** FSim simulates multi-day fires; burn_probs' cap systematically underestimates large fire events
+- **No crown fire:** Surface fire only, while FSim models crown fire initiation and spread (significant for dense forests)
 - **No suppression modeling:** Over-predicts fire extent; FSim's perimeter-trimming produces more realistic fire sizes
-- **Simpler weather sampling:** Empirical day sampling (~2,250 days) vs. FSim's 10k-50k synthetic years exploring the full weather distribution
+- **Fixed-duration simulations:** 48-hour default vs. FSim's weather-dependent fire termination; very large fires (Dixie, Camp) may still be underestimated
+- **Cellular automaton vs. MTT:** 8-connected grid produces less smooth perimeters than FSim's Huygens wavelet algorithm (though 30m resolution partially compensates)
+- **Empirical weather only:** Samples from ~2,250 observed fire-season days vs. FSim's 10k-50k synthetic years exploring the full weather distribution; cannot model weather extremes not yet observed
 - **Simpler calibration:** Single scalar factor vs. FSim's iterative fire-size-distribution matching
-- **No fire intensity output:** Does not produce flame-length probabilities needed for structural risk assessment
+- **No fire intensity output:** Does not produce flame-length probabilities needed for structural risk assessment (though native Rothermel intermediates could be extended)
+- **Conditional on ignitions:** Requires realized or hypothetical ignition points as input; does not independently estimate ignition probability or annual burn probability
 - **Limited geographic scope:** California only (Sonoma pilot); no CONUS coverage
 - **No future climate projections:** Current conditions only (FSim/OCR have circa 2047 projections)
+- **No spotting:** Ember transport not modeled; underestimates extreme fire spread across barriers
 
 ### OCR Strengths
 - **Leverages best available federal science:** FSim + WRC represent decades of USFS research and calibration
@@ -627,7 +663,7 @@ OCR provides both current and projected climate scenarios, plus the original ups
 - **No direct validation against fire outcomes:** Cannot test "did the model predict where fires actually burned?" -- validates only against other models
 - **Static blurring distance:** ~1.5 km may underestimate spread in extreme wind events (e.g., Santa Ana winds pushing fire >5 km into developed areas) or overestimate in calm conditions
 - **No uncertainty quantification:** Single point estimates, no confidence intervals
-- **BP resolution mismatch:** Advertises 30m resolution, but the underlying burn probability is 270m upscaled; true 30m detail comes only from the cRPS layer
+- **BP resolution mismatch:** Advertises 30m resolution, but the underlying burn probability is 270m upscaled; true 30m detail comes only from the cRPS layer (in contrast, burn_probs computes BP natively at 30m)
 
 ---
 
@@ -646,8 +682,11 @@ The two approaches are more complementary than competitive:
 | Rapid deployment to new regions | OCR |
 | Regulatory/actuarial defensibility | burn_probs (mechanistic model + direct validation) |
 | WUI risk where FSim assigns zero BP | OCR (wind-adjusted spreading) |
+| Per-fire risk attribution to parcels | burn_probs (per-ignition architecture) |
+| Fine-scale terrain resolution (canyons, ridgelines) | burn_probs (native 30m) |
+| Time-varying weather effects on fire shape | burn_probs (6-hr conditioned sequences) |
 
-A combined approach might use OCR for initial CONUS screening and burn_probs for detailed local analysis where mechanistic understanding and scenario testing are needed.
+A combined approach might use OCR for initial CONUS screening and burn_probs for detailed local analysis where mechanistic understanding, per-fire risk attribution, and scenario testing are needed.
 
 ---
 
@@ -679,20 +718,23 @@ LANDFIRE 2020 Fuel & Vegetation (USGS/USFS)
     |         |                                                    (OCR final output)
     |         |
     |         +---> burn_probs (independent implementation)
-    |                 |--- GridMET weather sampling (empirical, ~2,250 fire-season days)
-    |                 |--- Random Forest ignition model (10+ features, all fires)
-    |                 |--- Cellular automaton fire growth (Rothermel surface only)
+    |                 |--- WFIGS realized ignition points (conditional model)
+    |                 |--- Native Rothermel (two-category fuel weighting, dynamic herb transfer)
+    |                 |--- Physics-based fuel moisture (Simard 1968 EMC + ERC-driven live fuel)
+    |                 |--- GridMET weather (temperature-conditioned 6-hr empirical sequences)
+    |                 |--- Cellular automaton fire growth (30m, 48hr default, time-varying weather)
     |                 |--- No suppression, no crown fire
     |                 |--- Scalar calibration (observed / predicted annual rate)
     |                 |
-    |                 +---> Annual burn probability (270m, California)
+    |                 +---> Per-ignition burn probability (30m, California)
+    |                       + Sparse (ignition_id, parcel_id, burn_probability) tables
     |
     +---> USGS 3DEP terrain ---> burn_probs (slope/aspect in spread + ignition features)
                                  FSim (embedded in landscape file)
 
 Weather Sources:
   RAWS stations ---> FireFamilyPlus ---> FSim (synthetic weather generation)
-  GridMET (U. Idaho, 4km daily) -------> burn_probs (direct spread simulation input)
+  GridMET (U. Idaho, 4km daily) -------> burn_probs (temp-conditioned sequences → fuel moisture → spread)
   CONUS404 (NCAR, 4km hourly) ---------> OCR (fire-weather wind direction for blurring)
 
 Building Sources:
@@ -700,7 +742,8 @@ Building Sources:
   Overture Maps Foundation -------------> OCR (156M CONUS buildings)
 
 Validation Sources:
-  CAL FIRE FRAP perimeters -------------> burn_probs (training, calibration, holdout testing)
+  NIFC WFIGS ignition points -----------> burn_probs (realized ignition inputs)
+  CAL FIRE FRAP perimeters -------------> burn_probs (perimeter matching, calibration, holdout testing)
   US historical fire perimeters --------> OCR (benchmarking BP), FSim (calibration target)
   Scott et al. 2024 / CAL FIRE --------> OCR (cross-dataset concordance)
   Moran et al. 2025 -------------------> FSim (benchmarked 2020-2023 CA fires)
@@ -715,4 +758,7 @@ Validation Sources:
 - **Moran, C.J. et al. (2025).** Benchmarking performance of annual burn probability modeling against subsequent wildfire activity in California. *Nature Scientific Reports*. DOI: 10.1038/s41598-025-07968-6
 - **Rasmussen, R. et al. (2023).** CONUS404: The NCAR-USGS 4-km long-term regional hydroclimate reanalysis. DOI: 10.1175/BAMS-D-21-0326.1
 - **Rothermel, R.C. (1972).** A mathematical model for predicting fire spread in wildland fuels. USFS Research Paper INT-115.
+- **Simard, A.J. (1968).** The moisture content of forest fuels. Forest Fire Research Institute, Information Report FF-X-14. (EMC model used by burn_probs for fuel moisture estimation)
+- **Andrews, P.L. (2012).** Modeling wind adjustment factor and midflame wind speed for Rothermel's surface fire spread model. USFS RMRS-GTR-266. (Wind adjustment factor used by burn_probs)
+- **Anderson, H.E. (1983).** Predicting wind-driven wild land fire size and shape. USFS Research Paper INT-305. (Elliptical fire shape model used by burn_probs)
 - **Van Wagner, C.E. (1977).** Conditions for the start and spread of crown fire. *Canadian Journal of Forest Research*, 7(1): 23-34.

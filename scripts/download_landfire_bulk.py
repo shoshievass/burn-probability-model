@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Download LANDFIRE LF2023 CONUS products and clip to California at 30m.
+
+Downloads pre-built nationwide GeoTIFFs from the LANDFIRE Full Extent
+Downloads page, then clips and reprojects to EPSG:3310 at 30m resolution.
+
+This is far more reliable than the ImageServer REST API, which rate-limits
+and fails on large requests.
+"""
+
+import argparse
+import hashlib
+import logging
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import rasterio
+from rasterio.warp import calculate_default_transform, reproject, Resampling
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from config.settings import RAW_DATA_DIR, PROCESSED_DATA_DIR
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+# LANDFIRE LF2023 CONUS bulk downloads
+LANDFIRE_BASE = "https://www.landfire.gov/data-downloads/CONUS_LF2023"
+PRODUCTS = {
+    "FBFM40": {
+        "url": f"{LANDFIRE_BASE}/LF2023_FBFM40_CONUS.zip",
+        "md5": "6f8404d0c77453e53f2185634bee97d8",
+        "size_gb": 3.27,
+    },
+    "CC": {
+        "url": f"{LANDFIRE_BASE}/LF2023_CC_CONUS.zip",
+        "md5": "ba1e6673164c6168c107222e1703b978",
+        "size_gb": 1.94,
+    },
+    "CH": {
+        "url": f"{LANDFIRE_BASE}/LF2023_CH_CONUS.zip",
+        "md5": "68cc4e7dee7f550013cb0e57f592ee82",
+        "size_gb": 1.86,
+    },
+}
+
+# California bounding box (EPSG:3310 California Albers, approximate)
+CA_BOUNDS_4326 = (-124.5, 32.5, -114.0, 42.1)
+TARGET_CRS = "EPSG:3310"
+TARGET_RESOLUTION = 30  # meters
+
+
+def download_file(url: str, dest: Path, expected_md5: str = None) -> Path:
+    """Download a file with progress reporting and optional MD5 check."""
+    import requests
+
+    if dest.exists():
+        if expected_md5:
+            md5 = hashlib.md5(dest.read_bytes()).hexdigest()
+            if md5 == expected_md5:
+                logger.info(f"Already downloaded and verified: {dest.name}")
+                return dest
+            logger.warning(f"MD5 mismatch for {dest.name}, re-downloading")
+        else:
+            logger.info(f"Already downloaded: {dest.name}")
+            return dest
+
+    logger.info(f"Downloading {url}")
+    logger.info(f"  -> {dest}")
+
+    response = requests.get(url, stream=True, timeout=60)
+    response.raise_for_status()
+
+    total = int(response.headers.get("content-length", 0))
+    downloaded = 0
+
+    with open(dest, "wb") as f:
+        for chunk in response.iter_content(chunk_size=8 * 1024 * 1024):
+            f.write(chunk)
+            downloaded += len(chunk)
+            if total > 0:
+                pct = 100 * downloaded / total
+                logger.info(f"  {downloaded / 1e9:.2f} / {total / 1e9:.2f} GB ({pct:.0f}%)")
+
+    if expected_md5:
+        md5 = hashlib.md5(dest.read_bytes()).hexdigest()
+        if md5 != expected_md5:
+            logger.warning(f"MD5 mismatch: expected {expected_md5}, got {md5}")
+        else:
+            logger.info(f"MD5 verified: {md5}")
+
+    return dest
+
+
+def extract_tif(zip_path: Path, output_dir: Path) -> Path:
+    """Extract the .tif file from a LANDFIRE zip archive."""
+    with zipfile.ZipFile(zip_path) as zf:
+        tif_names = [n for n in zf.namelist() if n.lower().endswith(".tif")]
+        if not tif_names:
+            raise FileNotFoundError(f"No .tif file found in {zip_path}")
+
+        tif_name = tif_names[0]
+        logger.info(f"Extracting {tif_name} from {zip_path.name}")
+        zf.extract(tif_name, output_dir)
+        return output_dir / tif_name
+
+
+def clip_and_reproject(
+    src_path: Path,
+    dst_path: Path,
+    bounds_4326: tuple = CA_BOUNDS_4326,
+    dst_crs: str = TARGET_CRS,
+    resolution: int = TARGET_RESOLUTION,
+    resampling: Resampling = Resampling.nearest,
+) -> Path:
+    """Clip a CONUS raster to California and reproject to EPSG:3310 at 30m.
+
+    Computes the output grid from the CA bounds in the target CRS, then
+    reprojects from the source (EPSG:5070 typically) in row-strips.
+    """
+    from rasterio.warp import transform_bounds
+
+    logger.info(f"Clipping {src_path.name} to California at {resolution}m...")
+
+    # Compute target grid directly from CA bounds in the output CRS
+    dst_bounds = transform_bounds("EPSG:4326", dst_crs, *bounds_4326)
+
+    with rasterio.open(src_path) as src:
+        transform, width, height = calculate_default_transform(
+            src.crs, dst_crs,
+            src.width, src.height,
+            *src.bounds,
+            resolution=(resolution, resolution),
+        )
+
+        # Override transform to cover only CA, not the full CONUS
+        from rasterio.transform import from_bounds
+        transform = from_bounds(*dst_bounds, width=int((dst_bounds[2] - dst_bounds[0]) / resolution),
+                                height=int((dst_bounds[3] - dst_bounds[1]) / resolution))
+        width = int((dst_bounds[2] - dst_bounds[0]) / resolution)
+        height = int((dst_bounds[3] - dst_bounds[1]) / resolution)
+
+        profile = {
+            "driver": "GTiff",
+            "dtype": src.dtypes[0],
+            "width": width,
+            "height": height,
+            "count": 1,
+            "crs": dst_crs,
+            "transform": transform,
+            "compress": "lzw",
+            "nodata": src.nodata,
+            "tiled": True,
+            "blockxsize": 512,
+            "blockysize": 512,
+        }
+
+        # Reproject in strips
+        strip_rows = 512
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        with rasterio.open(dst_path, "w", **profile) as dst:
+            for row_start in range(0, height, strip_rows):
+                n_rows = min(strip_rows, height - row_start)
+                out_window = rasterio.windows.Window(0, row_start, width, n_rows)
+                strip_transform = rasterio.windows.transform(out_window, transform)
+                strip = np.empty((1, n_rows, width), dtype=src.dtypes[0])
+                reproject(
+                    source=rasterio.band(src, 1),
+                    destination=strip,
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    dst_transform=strip_transform,
+                    dst_crs=dst_crs,
+                    resampling=resampling,
+                )
+                dst.write(strip[0], 1, window=out_window)
+
+    logger.info(f"  -> {dst_path} ({width}x{height} @ {resolution}m)")
+    return dst_path
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Download LANDFIRE bulk data for CA")
+    parser.add_argument("--products", nargs="+", default=["FBFM40", "CC", "CH"])
+    parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument("--keep-zip", action="store_true", help="Keep zip files after extraction")
+    args = parser.parse_args()
+
+    output_dir = args.output_dir or RAW_DATA_DIR / "landfire"
+    zip_dir = output_dir / "bulk_zips"
+    zip_dir.mkdir(parents=True, exist_ok=True)
+
+    logger.info("=" * 60)
+    logger.info("LANDFIRE BULK DOWNLOAD — LF2023 CONUS")
+    logger.info("=" * 60)
+
+    for product in args.products:
+        if product not in PRODUCTS:
+            logger.error(f"Unknown product: {product}")
+            continue
+
+        info = PRODUCTS[product]
+        logger.info(f"\n--- {product} ({info['size_gb']:.1f} GB) ---")
+
+        # Check if final clipped product already exists
+        final_path = output_dir / f"{product}.tif"
+        if final_path.exists():
+            with rasterio.open(final_path) as src:
+                res = abs(src.transform[0])
+                if res <= TARGET_RESOLUTION + 1:
+                    logger.info(f"Already exists at {res:.0f}m: {final_path}")
+                    continue
+
+        # Download zip
+        zip_path = zip_dir / f"LF2023_{product}_CONUS.zip"
+        download_file(info["url"], zip_path, info["md5"])
+
+        # Extract
+        conus_tif = extract_tif(zip_path, output_dir / "conus")
+
+        # Clip to CA and reproject
+        resamp = Resampling.nearest if product == "FBFM40" else Resampling.bilinear
+        clip_and_reproject(conus_tif, final_path, resampling=resamp)
+
+        # Clean up CONUS tif (keep zip if requested)
+        conus_tif.unlink(missing_ok=True)
+        if not args.keep_zip:
+            zip_path.unlink(missing_ok=True)
+
+    logger.info("\n" + "=" * 60)
+    logger.info("LANDFIRE BULK DOWNLOAD COMPLETE")
+    logger.info("=" * 60)
+    for product in args.products:
+        p = output_dir / f"{product}.tif"
+        if p.exists():
+            with rasterio.open(p) as src:
+                logger.info(f"  {product}: {src.width}x{src.height} @ {abs(src.transform[0]):.0f}m")
+
+
+if __name__ == "__main__":
+    main()

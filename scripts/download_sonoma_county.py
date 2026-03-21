@@ -4,7 +4,7 @@ Download expanded terrain and LANDFIRE data for full Sonoma County.
 
 Uses USGS 3DEP and LANDFIRE REST APIs to download data covering:
 - Sonoma County bounds: -123.6 to -122.2 longitude, 38.1 to 38.9 latitude
-- Resolution: 270m (EPSG:3310 California Albers)
+- Resolution: 30m (EPSG:3310 California Albers)
 """
 
 import logging
@@ -44,7 +44,7 @@ LANDFIRE_PRODUCTS = {
 }
 
 # Target resolution and CRS
-TARGET_RESOLUTION = 270  # meters
+TARGET_RESOLUTION = 30  # meters
 TARGET_CRS = "EPSG:3310"  # California Albers
 
 
@@ -473,13 +473,12 @@ def main():
     terrain_dir = RAW_DATA_DIR / "terrain"
     landfire_dir = RAW_DATA_DIR / "landfire"
 
-    # Image size for full county at ~270m resolution
+    # Image size for full county at 30m resolution
     # County is about 1.4 degrees x 0.8 degrees
     # At 38 degrees latitude, 1 degree longitude ~ 87km
-    # Width: 1.4 * 87 = 122 km -> 122000 / 270 ~ 450 pixels
-    # Height: 0.8 * 111 = 89 km -> 89000 / 270 ~ 330 pixels
-    # Use larger size to ensure good coverage
-    image_size = (1000, 800)
+    # Width: 1.4 * 87 = 122 km -> 122000 / 30 ~ 4067 pixels
+    # Height: 0.8 * 111 = 89 km -> 89000 / 30 ~ 2967 pixels
+    image_size = (4100, 3000)
 
     # Step 1: Download USGS DEM
     logger.info("")

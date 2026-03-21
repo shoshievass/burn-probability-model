@@ -334,14 +334,48 @@ def load_ignition_points(path: Optional[Path] = None) -> gpd.GeoDataFrame:
     return gpd.read_parquet(path)
 
 
+def _pick_closest_ignition(candidates, perimeter_geom, max_distance_m=50_000):
+    """Pick the WFIGS ignition point closest to a fire perimeter.
+
+    Parameters
+    ----------
+    candidates : list of shapely Point
+        Candidate ignition geometries.
+    perimeter_geom : shapely Geometry
+        Fire perimeter polygon.
+    max_distance_m : float
+        Reject matches farther than this from the perimeter (metres).
+
+    Returns
+    -------
+    (Point, float) or (None, inf)
+        Best point and its distance to the perimeter.
+    """
+    best_pt = None
+    best_dist = float("inf")
+    for pt in candidates:
+        d = perimeter_geom.distance(pt)
+        if d < best_dist:
+            best_dist = d
+            best_pt = pt
+    if best_dist > max_distance_m:
+        return None, float("inf")
+    return best_pt, best_dist
+
+
 def match_ignitions_to_perimeters(
     fire_perimeters: gpd.GeoDataFrame,
     wfigs_ignitions: gpd.GeoDataFrame,
+    max_distance_m: float = 50_000,
 ) -> gpd.GeoDataFrame:
     """
     Match WFIGS ignition point-of-origin data to fire perimeters.
 
     Uses IrwinID matching first, then name+year matching for older fires.
+    When multiple WFIGS records share the same name+year, the point
+    closest to the fire perimeter is chosen.  Matches farther than
+    *max_distance_m* from the perimeter are rejected.
+
     Adds 'ignition_x', 'ignition_y', and 'ignition_source' columns.
     Unmatched perimeters get centroid coordinates as fallback.
 
@@ -351,6 +385,9 @@ def match_ignitions_to_perimeters(
         Fire perimeter polygons (FRAP). Must have geometry column.
     wfigs_ignitions : GeoDataFrame
         WFIGS ignition point-of-origin data.
+    max_distance_m : float
+        Maximum allowed distance (m) between an ignition point and
+        the fire perimeter for the match to be accepted.
 
     Returns
     -------
@@ -394,18 +431,25 @@ def match_ignitions_to_perimeters(
                 key = str(iid).strip().lower()
                 if key in ign_lookup:
                     pt = ign_lookup[key]
-                    result.at[idx, "ignition_x"] = pt.x
-                    result.at[idx, "ignition_y"] = pt.y
-                    result.at[idx, "ignition_source"] = "wfigs_irwinid"
-                    matched.add(idx)
+                    dist = row.geometry.distance(pt)
+                    if dist <= max_distance_m:
+                        result.at[idx, "ignition_x"] = pt.x
+                        result.at[idx, "ignition_y"] = pt.y
+                        result.at[idx, "ignition_source"] = "wfigs_irwinid"
+                        matched.add(idx)
+                    else:
+                        logger.warning(
+                            f"IrwinID match for fire at idx {idx} rejected: "
+                            f"ignition {dist/1000:.1f} km from perimeter"
+                        )
 
     if matched:
         logger.info(f"Matched {len(matched)} fires by IrwinID")
 
     # Strategy 2: Name + year matching for unmatched perimeters
+    # Collect ALL candidates per (name, year) to handle duplicates.
     unmatched_idx = result.index.difference(matched)
     if len(unmatched_idx) > 0:
-        # Detect column names
         perim_name_col = next(
             (c for c in ["fire_name", "FIRE_NAME"] if c in result.columns), None
         )
@@ -421,14 +465,15 @@ def match_ignitions_to_perimeters(
         )
 
         if perim_name_col and perim_year_col and ign_name_col and ign_year_col:
-            # Build lookup: (normalized_name, year) -> geometry
-            name_year_lookup = {}
+            # Build lookup: (normalized_name, year) -> list of geometries
+            from collections import defaultdict
+            name_year_lookup = defaultdict(list)
             for _, row in wfigs_ignitions.iterrows():
                 name = row[ign_name_col]
                 yr = row[ign_year_col]
                 if name and yr:
                     key = (str(name).strip().upper(), int(yr))
-                    name_year_lookup[key] = row.geometry
+                    name_year_lookup[key].append(row.geometry)
 
             name_matched = 0
             for idx in unmatched_idx:
@@ -437,16 +482,53 @@ def match_ignitions_to_perimeters(
                 yr = row[perim_year_col]
                 if name and yr:
                     key = (str(name).strip().upper(), int(yr))
-                    if key in name_year_lookup:
-                        pt = name_year_lookup[key]
+                    candidates = name_year_lookup.get(key)
+                    if not candidates:
+                        continue
+                    pt, dist = _pick_closest_ignition(
+                        candidates, row.geometry, max_distance_m
+                    )
+                    if pt is not None:
                         result.at[idx, "ignition_x"] = pt.x
                         result.at[idx, "ignition_y"] = pt.y
                         result.at[idx, "ignition_source"] = "wfigs_name_year"
                         matched.add(idx)
                         name_matched += 1
+                    else:
+                        logger.warning(
+                            f"Name+year match for '{name}' ({int(yr)}) rejected: "
+                            f"closest candidate {dist/1000:.1f} km from perimeter "
+                            f"({len(candidates)} candidates)"
+                        )
 
             if name_matched:
                 logger.info(f"Matched {name_matched} fires by name+year")
+
+    # Strategy 3: Spatial join — find the closest WFIGS point inside or
+    # near each unmatched perimeter regardless of name.
+    still_unmatched = result.index.difference(matched)
+    if len(still_unmatched) > 0:
+        spatial_matched = 0
+        for idx in still_unmatched:
+            perim = result.loc[idx, "geometry"]
+            # Buffer the perimeter slightly for near-edge ignitions
+            search_area = perim.buffer(5000)  # 5 km buffer
+            candidates = []
+            for _, ign_row in wfigs_ignitions.iterrows():
+                if search_area.contains(ign_row.geometry):
+                    candidates.append(ign_row.geometry)
+            if candidates:
+                pt, dist = _pick_closest_ignition(
+                    candidates, perim, max_distance_m
+                )
+                if pt is not None:
+                    result.at[idx, "ignition_x"] = pt.x
+                    result.at[idx, "ignition_y"] = pt.y
+                    result.at[idx, "ignition_source"] = "wfigs_spatial"
+                    matched.add(idx)
+                    spatial_matched += 1
+        if spatial_matched:
+            logger.info(f"Matched {spatial_matched} fires by spatial proximity")
 
     # Fallback: centroid for any still unmatched
     still_unmatched = result.index.difference(matched)

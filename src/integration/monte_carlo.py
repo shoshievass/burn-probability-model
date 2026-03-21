@@ -5,6 +5,7 @@ distributions, estimates the probability that each cell/parcel burns.
 """
 
 import logging
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple, Callable
 from dataclasses import dataclass
@@ -14,6 +15,49 @@ import pandas as pd
 from config.settings import OUTPUT_DIR
 
 logger = logging.getLogger(__name__)
+
+
+def _fire_spread_worker(args):
+    """Top-level worker function for parallel fire spread simulation.
+
+    Must be at module level to be picklable by multiprocessing.
+    Returns (clipped_burned, row_offset, col_offset) to avoid
+    allocating full-grid arrays in each worker process.
+
+    Dynamically sizes the buffer around the ignition based on the
+    simulation duration to avoid allocating a full 100 km grid for
+    short-duration events.  A 1-day fire (720 min at ~10 m/min)
+    needs only ~15 km vs 100 km for a 7-day fire.
+    """
+    landscape_path, ignition_xy, duration_minutes, weather, nrows, ncols = args
+    from src.spread.flammap_wrapper import run_basic_fire_spread
+
+    # Dynamic buffer: max_ros * duration * safety_factor, with floor of 15 km
+    max_ros_m_per_min = 15.0  # generous max ROS
+    buffer_m = max(15_000, max_ros_m_per_min * duration_minutes * 1.5)
+    buffer_m = min(buffer_m, 100_000)  # cap at 100 km
+
+    try:
+        result = run_basic_fire_spread(
+            landscape_path=landscape_path,
+            ignition_point=ignition_xy,
+            duration_minutes=duration_minutes,
+            wind_speed=weather.get("wind_speed", 10) / 2.237,
+            wind_direction=weather.get("wind_direction", 270),
+            weather_periods=weather.get("weather_periods"),
+            weather_period_minutes=360,
+            buffer_m=buffer_m,
+        )
+        return (result["burned_area"], result["row_offset"], result["col_offset"])
+    except Exception:
+        return (np.zeros((0, 0), dtype=np.uint8), 0, 0)
+
+
+def _accumulate(counts, worker_result):
+    """Add a clipped worker result into the full-grid accumulator."""
+    clipped, r0, c0 = worker_result
+    if clipped.size > 0:
+        counts[r0:r0 + clipped.shape[0], c0:c0 + clipped.shape[1]] += clipped
 
 
 @dataclass
@@ -162,7 +206,7 @@ class MonteCarloEngine:
                 self.resolution = abs(src.transform[0])
         except Exception:
             self.bounds = (-200000, -50000, -100000, 50000)
-            self.resolution = 270
+            self.resolution = 30
             self.ncols = int((self.bounds[2] - self.bounds[0]) / self.resolution)
             self.nrows = int((self.bounds[3] - self.bounds[1]) / self.resolution)
             import rasterio
@@ -216,7 +260,8 @@ class MonteCarloEngine:
 
         from rasterio.transform import rowcol
 
-        iteration = 0
+        # Pre-sample all weather and build work items
+        work_items = []
         for i, point in enumerate(ignition_points):
             if not (self.bounds[0] <= point[0] <= self.bounds[2] and
                     self.bounds[1] <= point[1] <= self.bounds[3]):
@@ -232,6 +277,10 @@ class MonteCarloEngine:
                 logger.debug(f"Ignition {i} coordinate conversion failed: {e}")
                 continue
 
+            # Convert row/col to x/y for the worker
+            x = self.transform.c + col * self.transform.a + self.transform.a / 2
+            y = self.transform.f + row * self.transform.e + self.transform.e / 2
+
             for w in range(n_weather_samples):
                 if use_empirical:
                     weather = self._sample_weather(extreme=False)
@@ -239,9 +288,36 @@ class MonteCarloEngine:
                     is_extreme = w < n_extreme
                     weather = self._sample_weather(extreme=is_extreme)
 
-                burned = self._simulate_fire_spread((row, col), weather)
-                burn_counts += burned
+                # Use per-sample duration from weather event, fall back to config
+                duration = weather.get(
+                    "duration_minutes",
+                    self.config.simulation_duration_minutes,
+                )
 
+                work_items.append((
+                    self.landscape_path, (x, y),
+                    duration,
+                    weather, self.nrows, self.ncols,
+                ))
+
+        # Run simulations in parallel
+        n_workers = min(self.config.n_cores, len(work_items)) if work_items else 1
+        iteration = 0
+
+        if n_workers > 1 and len(work_items) > 1:
+            logger.info(f"Running {len(work_items)} simulations across {n_workers} workers")
+            with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                for result in pool.map(_fire_spread_worker, work_items, chunksize=self.config.chunk_size):
+                    _accumulate(burn_counts, result)
+                    iteration += 1
+                    if iteration % 500 == 0:
+                        logger.info(f"Completed {iteration}/{total_iterations} simulations")
+                        if progress_callback:
+                            progress_callback(iteration / total_iterations)
+        else:
+            for item in work_items:
+                result = _fire_spread_worker(item)
+                _accumulate(burn_counts, result)
                 iteration += 1
                 if iteration % 500 == 0:
                     logger.info(f"Completed {iteration}/{total_iterations} simulations")
@@ -319,6 +395,8 @@ class MonteCarloEngine:
             n_extreme = int(n_weather_samples * self.config.extreme_weather_fraction)
             logger.info(f"Weather sampling: DEFAULT ({self.config.extreme_weather_fraction:.0%} extreme)")
 
+        n_workers = min(self.config.n_cores, n_weather_samples) if n_weather_samples > 1 else 1
+
         iteration = 0
         for i, (point, ign_id) in enumerate(zip(ignition_points, ignition_ids)):
             if not (self.bounds[0] <= point[0] <= self.bounds[2] and
@@ -338,9 +416,12 @@ class MonteCarloEngine:
                 iteration += n_weather_samples
                 continue
 
-            # Fresh per-ignition accumulator
-            ignition_burn_counts = np.zeros((self.nrows, self.ncols), dtype=np.int32)
+            # Convert row/col to x/y for the worker
+            x = self.transform.c + col * self.transform.a + self.transform.a / 2
+            y = self.transform.f + row * self.transform.e + self.transform.e / 2
 
+            # Pre-sample weather and build work items for this ignition
+            work_items = []
             for w in range(n_weather_samples):
                 if use_empirical:
                     weather = self._sample_weather(extreme=False)
@@ -348,14 +429,39 @@ class MonteCarloEngine:
                     is_extreme = w < n_extreme
                     weather = self._sample_weather(extreme=is_extreme)
 
-                burned = self._simulate_fire_spread((row, col), weather)
-                ignition_burn_counts += burned
+                # Use per-sample duration from weather event, fall back to config
+                duration = weather.get(
+                    "duration_minutes",
+                    self.config.simulation_duration_minutes,
+                )
 
-                iteration += 1
-                if iteration % 500 == 0:
-                    logger.info(f"Completed {iteration}/{total_iterations} simulations")
-                    if progress_callback:
-                        progress_callback(iteration / total_iterations)
+                work_items.append((
+                    self.landscape_path, (x, y),
+                    duration,
+                    weather, self.nrows, self.ncols,
+                ))
+
+            # Fresh per-ignition accumulator
+            ignition_burn_counts = np.zeros((self.nrows, self.ncols), dtype=np.int32)
+
+            if n_workers > 1 and len(work_items) > 1:
+                with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                    for result in pool.map(_fire_spread_worker, work_items, chunksize=self.config.chunk_size):
+                        _accumulate(ignition_burn_counts, result)
+                        iteration += 1
+                        if iteration % 500 == 0:
+                            logger.info(f"Completed {iteration}/{total_iterations} simulations")
+                            if progress_callback:
+                                progress_callback(iteration / total_iterations)
+            else:
+                for item in work_items:
+                    result = _fire_spread_worker(item)
+                    _accumulate(ignition_burn_counts, result)
+                    iteration += 1
+                    if iteration % 500 == 0:
+                        logger.info(f"Completed {iteration}/{total_iterations} simulations")
+                        if progress_callback:
+                            progress_callback(iteration / total_iterations)
 
             # Compute per-ignition burn probability
             burn_prob = ignition_burn_counts / n_weather_samples
@@ -416,12 +522,23 @@ class MonteCarloEngine:
 
     def _sample_weather(self, extreme: bool = False) -> Dict:
         """
-        Sample a weather scenario.
+        Sample a fire weather event with weather-conditioned duration.
 
-        With empirical data, samples a random fire season day from GridMET.
-        Without empirical data, uses hardcoded normal/extreme scenarios.
+        With empirical data, uses ``sample_fire_weather_event`` to draw a
+        start date from the fire-season pool, then walks forward through
+        consecutive GridMET days while fire weather persists (ERC above
+        threshold, no significant precipitation).  Each sample thus gets
+        a *variable* duration that is jointly determined with the weather.
+
+        Without empirical data, uses hardcoded normal/extreme scenarios
+        with the configured fixed duration.
+
+        Returns a dict with:
+          - 'weather_periods': list of per-period dicts
+          - 'duration_minutes': total active burn time for this sample
+          - top-level keys from the first period for backward compatibility
         """
-        from src.spread.weather_streams import sample_weather_scenario
+        from src.spread.weather_streams import sample_fire_weather_event
 
         if self.gridmet_ds is not None:
             import pyproj
@@ -433,23 +550,44 @@ class MonteCarloEngine:
                 (self.bounds[1] + self.bounds[3]) / 2,
             )
 
-            scenario = sample_weather_scenario(
+            event = sample_fire_weather_event(
                 self.gridmet_ds,
                 lat=lat,
                 lon=lon,
-                sample_extreme=False,
-                season="fire",
+                period_minutes=360,
+                active_hours_per_day=12.0,
+                erc_percentile=75.0,
+                precip_threshold_mm=2.5,
+                max_days=7,
             )
 
+            # Build per-period weather (wind in m/s, plus temp/RH/ERC for
+            # Rothermel fuel moisture computation)
+            weather_periods = [
+                {
+                    "wind_speed": s.wind_speed_mph / 2.237,
+                    "wind_direction": s.wind_direction,
+                    "temp_max": s.temp_max_f,
+                    "rh_min": s.rh_min,
+                    "erc": s.erc,
+                    "fm100": s.fuel_moisture_100hr,
+                }
+                for s in event.scenarios
+            ]
+
+            first = event.scenarios[0]
             return {
-                "temp_max": scenario.temp_max_f,
-                "temp_min": scenario.temp_min_f,
-                "rh_min": scenario.rh_min,
-                "rh_max": scenario.rh_max,
-                "wind_speed": scenario.wind_speed_mph,
-                "wind_direction": scenario.wind_direction,
-                "erc": scenario.erc,
-                "is_extreme": scenario.is_extreme,
+                "temp_max": first.temp_max_f,
+                "temp_min": first.temp_min_f,
+                "rh_min": first.rh_min,
+                "rh_max": first.rh_max,
+                "wind_speed": first.wind_speed_mph,
+                "wind_direction": first.wind_direction,
+                "erc": first.erc,
+                "is_extreme": first.is_extreme,
+                "weather_periods": weather_periods,
+                "duration_minutes": event.duration_minutes,
+                "n_active_days": event.n_active_days,
             }
         else:
             if extreme:
@@ -462,6 +600,7 @@ class MonteCarloEngine:
                     "wind_direction": 45,
                     "erc": 95,
                     "is_extreme": True,
+                    "duration_minutes": self.config.simulation_duration_minutes,
                 }
             else:
                 return {
@@ -473,42 +612,8 @@ class MonteCarloEngine:
                     "wind_direction": 270,
                     "erc": 60,
                     "is_extreme": False,
+                    "duration_minutes": self.config.simulation_duration_minutes,
                 }
-
-    def _simulate_fire_spread(
-        self,
-        ignition_point: Tuple[int, int],
-        weather: Dict,
-    ) -> np.ndarray:
-        """
-        Simulate fire spread from ignition point.
-
-        Returns binary mask of burned cells.
-        """
-        from src.spread.flammap_wrapper import run_basic_fire_spread
-
-        row, col = ignition_point
-
-        x = self.transform.c + col * self.transform.a + self.transform.a / 2
-        y = self.transform.f + row * self.transform.e + self.transform.e / 2
-
-        try:
-            result = run_basic_fire_spread(
-                landscape_path=self.landscape_path,
-                ignition_point=(x, y),
-                duration_minutes=self.config.simulation_duration_minutes,
-                wind_speed=weather.get("wind_speed", 10) / 2.237,  # mph to m/s
-                wind_direction=weather.get("wind_direction", 270),
-            )
-
-            return result["burned_area"]
-
-        except Exception as e:
-            logger.warning(f"Fire spread simulation failed: {e}")
-            burned = np.zeros((self.nrows, self.ncols), dtype=np.uint8)
-            burned[row, col] = 1
-            return burned
-
 
 def compute_calibration_factor(
     predicted_prob: np.ndarray,
