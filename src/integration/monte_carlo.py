@@ -615,6 +615,141 @@ class MonteCarloEngine:
                     "duration_minutes": self.config.simulation_duration_minutes,
                 }
 
+    def _get_actual_weather(
+        self,
+        alarm_date: "datetime",
+        cont_date: "datetime" = None,
+    ) -> Dict:
+        """
+        Extract actual weather from GridMET for a historical fire's dates.
+
+        Returns a weather dict in the same format as _sample_weather(),
+        with weather_periods and duration_minutes derived from the actual
+        alarm-to-containment window.
+        """
+        from src.spread.weather_streams import extract_actual_weather_event
+
+        if self.gridmet_ds is None:
+            raise ValueError("Actual weather mode requires GridMET data")
+
+        import pyproj
+        transformer = pyproj.Transformer.from_crs(
+            "EPSG:3310", "EPSG:4326", always_xy=True
+        )
+        lon, lat = transformer.transform(
+            (self.bounds[0] + self.bounds[2]) / 2,
+            (self.bounds[1] + self.bounds[3]) / 2,
+        )
+
+        event = extract_actual_weather_event(
+            self.gridmet_ds,
+            lat=lat,
+            lon=lon,
+            alarm_date=alarm_date,
+            cont_date=cont_date,
+            period_minutes=360,
+            active_hours_per_day=12.0,
+            max_days=30,
+        )
+
+        weather_periods = [
+            {
+                "wind_speed": s.wind_speed_mph / 2.237,
+                "wind_direction": s.wind_direction,
+                "temp_max": s.temp_max_f,
+                "rh_min": s.rh_min,
+                "erc": s.erc,
+                "fm100": s.fuel_moisture_100hr,
+            }
+            for s in event.scenarios
+        ]
+
+        first = event.scenarios[0]
+        return {
+            "temp_max": first.temp_max_f,
+            "temp_min": first.temp_min_f,
+            "rh_min": first.rh_min,
+            "rh_max": first.rh_max,
+            "wind_speed": first.wind_speed_mph,
+            "wind_direction": first.wind_direction,
+            "erc": first.erc,
+            "is_extreme": first.is_extreme,
+            "weather_periods": weather_periods,
+            "duration_minutes": event.duration_minutes,
+            "n_active_days": event.n_active_days,
+        }
+
+    def run_actual_weather(
+        self,
+        ignition_point: Tuple[float, float],
+        alarm_date: "datetime",
+        cont_date: "datetime" = None,
+    ) -> MonteCarloResult:
+        """
+        Run a single deterministic simulation using actual historical weather.
+
+        This is the "hindcast" mode: given the actual alarm date and
+        containment date, extract the real GridMET weather for those days
+        and simulate fire spread once.  The result has n_iterations=1,
+        so burn_probability is binary (0 or 1 per cell).
+
+        Parameters
+        ----------
+        ignition_point : (x, y)
+            Ignition location in EPSG:3310.
+        alarm_date : datetime
+            Fire alarm / discovery date.
+        cont_date : datetime, optional
+            Containment date.  If None, uses up to 30 days of weather.
+
+        Returns
+        -------
+        MonteCarloResult with n_iterations=1.
+        """
+        from rasterio.transform import rowcol
+
+        weather = self._get_actual_weather(alarm_date, cont_date)
+        duration = weather["duration_minutes"]
+
+        logger.info(
+            f"Actual-weather simulation: {weather['n_active_days']} days, "
+            f"{duration} min, alarm={alarm_date}"
+        )
+
+        # Validate ignition
+        if not (self.bounds[0] <= ignition_point[0] <= self.bounds[2] and
+                self.bounds[1] <= ignition_point[1] <= self.bounds[3]):
+            logger.error("Ignition outside landscape bounds")
+            return MonteCarloResult(
+                burn_counts=np.zeros((self.nrows, self.ncols), dtype=np.int32),
+                n_iterations=1,
+                bounds=self.bounds,
+                resolution=self.resolution,
+                transform=self.transform,
+            )
+
+        row, col = rowcol(self.transform, ignition_point[0], ignition_point[1])
+        x = self.transform.c + col * self.transform.a + self.transform.a / 2
+        y = self.transform.f + row * self.transform.e + self.transform.e / 2
+
+        work_item = (
+            self.landscape_path, (x, y),
+            duration, weather, self.nrows, self.ncols,
+        )
+
+        result = _fire_spread_worker(work_item)
+        burn_counts = np.zeros((self.nrows, self.ncols), dtype=np.int32)
+        _accumulate(burn_counts, result)
+
+        return MonteCarloResult(
+            burn_counts=burn_counts,
+            n_iterations=1,
+            bounds=self.bounds,
+            resolution=self.resolution,
+            transform=self.transform,
+        )
+
+
 def compute_calibration_factor(
     predicted_prob: np.ndarray,
     fire_perimeters: "gpd.GeoDataFrame",

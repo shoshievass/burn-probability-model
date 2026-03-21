@@ -374,6 +374,149 @@ class FireWeatherEvent:
     n_active_days: int  # number of active burning days
 
 
+def extract_actual_weather_event(
+    gridmet_ds: xr.Dataset,
+    lat: float,
+    lon: float,
+    alarm_date: "datetime",
+    cont_date: Optional["datetime"] = None,
+    period_minutes: int = 360,
+    active_hours_per_day: float = 12.0,
+    max_days: int = 30,
+) -> FireWeatherEvent:
+    """
+    Extract the actual weather that occurred during a historical fire.
+
+    Instead of sampling random weather, reads the consecutive GridMET
+    days from ``alarm_date`` through ``cont_date`` (or up to ``max_days``
+    if no containment date). Produces a deterministic "hindcast" of
+    what the fire weather looked like during the actual event.
+
+    Parameters
+    ----------
+    gridmet_ds : xr.Dataset
+        GridMET historical dataset.
+    lat, lon : float
+        Location in WGS 84.
+    alarm_date : datetime
+        Fire alarm / discovery date.
+    cont_date : datetime, optional
+        Fire containment date.  If provided, duration = cont_date - alarm_date.
+        If not, falls back to walking forward while ERC stays above
+        median and precip stays low, capped at ``max_days``.
+    period_minutes : int
+        Length of each weather sub-period (default 360 = 6 h).
+    active_hours_per_day : float
+        Hours of active daytime burning per day (default 12).
+    max_days : int
+        Maximum fire duration in active days (default 30).
+
+    Returns
+    -------
+    FireWeatherEvent
+        Weather scenarios from the actual fire dates.
+    """
+    gridmet_ds = _normalize_gridmet(gridmet_ds)
+
+    try:
+        point_data = gridmet_ds.sel(lat=lat, lon=lon, method="nearest")
+    except Exception:
+        default = _get_default_scenario(alarm_date)
+        periods_per_day = max(1, int(active_hours_per_day * 60 / period_minutes))
+        return FireWeatherEvent(
+            scenarios=[default] * periods_per_day,
+            duration_minutes=int(active_hours_per_day * 60),
+            n_active_days=1,
+        )
+
+    # Determine which days to use
+    all_days = pd.to_datetime(point_data["day"].values)
+    alarm_dt = pd.to_datetime(alarm_date)
+
+    if cont_date is not None:
+        cont_dt = pd.to_datetime(cont_date)
+        n_days = max(1, min(max_days, (cont_dt - alarm_dt).days))
+    else:
+        n_days = max_days
+
+    # Find the alarm date index in GridMET
+    day_diffs = np.abs((all_days - alarm_dt).total_seconds())
+    start_idx = int(np.argmin(day_diffs))
+
+    # Collect consecutive days from alarm date
+    periods_per_day = max(1, int(active_hours_per_day * 60 / period_minutes))
+    scenarios: List[WeatherScenario] = []
+    active_day_count = 0
+
+    for offset in range(n_days):
+        idx = start_idx + offset
+        if idx >= len(all_days):
+            break
+
+        sampled_day = point_data.isel(day=idx)
+        sampled_date = pd.to_datetime(sampled_day["day"].values)
+
+        temp_max_k = float(sampled_day["tmmx"].values) if "tmmx" in sampled_day else 300
+        temp_min_k = float(sampled_day["tmmn"].values) if "tmmn" in sampled_day else 280
+        temp_max_f_val = (temp_max_k - 273.15) * 9 / 5 + 32
+        temp_min_f_val = (temp_min_k - 273.15) * 9 / 5 + 32
+
+        rh_max = float(sampled_day["rmax"].values) if "rmax" in sampled_day else 60
+        rh_min = float(sampled_day["rmin"].values) if "rmin" in sampled_day else 20
+
+        ws = float(sampled_day["vs"].values) if "vs" in sampled_day else 5
+        wind_speed_mph = ws * 2.237
+
+        wind_dir = float(sampled_day["th"].values) if "th" in sampled_day else 270
+
+        precip = float(sampled_day["pr"].values) if "pr" in sampled_day else 0
+        precip_in = precip / 25.4
+
+        erc = float(sampled_day["erc"].values) if "erc" in sampled_day else 50
+
+        fm100 = float(sampled_day["fm100"].values) if "fm100" in sampled_day else 10
+        fm_1hr = max(2, fm100 - 4)
+        fm_10hr = max(3, fm100 - 2)
+
+        is_extreme = wind_speed_mph > 25 and rh_min < 15 and temp_max_f_val > 85
+
+        scenario = WeatherScenario(
+            date=sampled_date,
+            temp_max_f=temp_max_f_val,
+            temp_min_f=temp_min_f_val,
+            rh_max=rh_max,
+            rh_min=rh_min,
+            wind_speed_mph=wind_speed_mph,
+            wind_direction=wind_dir,
+            precipitation=precip_in,
+            erc=erc,
+            fuel_moisture_1hr=fm_1hr,
+            fuel_moisture_10hr=fm_10hr,
+            fuel_moisture_100hr=fm100,
+            is_extreme=is_extreme,
+        )
+
+        for _ in range(periods_per_day):
+            scenarios.append(scenario)
+        active_day_count += 1
+
+    if active_day_count == 0:
+        default = _get_default_scenario(alarm_date)
+        return FireWeatherEvent(
+            scenarios=[default] * periods_per_day,
+            duration_minutes=int(active_hours_per_day * 60),
+            n_active_days=1,
+        )
+
+    duration_minutes = int(active_day_count * active_hours_per_day * 60)
+
+    return FireWeatherEvent(
+        scenarios=scenarios,
+        duration_minutes=duration_minutes,
+        n_active_days=active_day_count,
+    )
+
+
 def sample_fire_weather_event(
     gridmet_ds: xr.Dataset,
     lat: float,

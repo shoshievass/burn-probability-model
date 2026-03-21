@@ -109,8 +109,14 @@ def run_fire(
     weather_samples: int = 100,
     output_dir: Path = None,
     seed: int = 42,
+    actual_weather: bool = False,
 ):
-    """Run simulation for a single fire."""
+    """Run simulation for a single fire.
+
+    If actual_weather=True, runs a single deterministic simulation using
+    the actual GridMET weather from the fire's alarm date through its
+    containment date, instead of sampling random weather scenarios.
+    """
     import xarray as xr
 
     # Load manifest
@@ -225,9 +231,12 @@ def run_fire(
             parcels = parcels.to_crs(raster_crs)
         logger.info(f"Parcels: {len(parcels)}")
 
-    # Set up output
+    # Set up output — actual-weather results go to a separate subdirectory
     output_dir = output_dir or OUTPUT_DIR / "top_fires"
-    fire_output_dir = output_dir / f"fire_{fire_index:04d}"
+    if actual_weather:
+        fire_output_dir = output_dir / "actual_weather" / f"fire_{fire_index:04d}"
+    else:
+        fire_output_dir = output_dir / f"fire_{fire_index:04d}"
     fire_output_dir.mkdir(parents=True, exist_ok=True)
 
     # Initialize engine
@@ -249,7 +258,35 @@ def run_fire(
     ignition_points = [(ix, iy)]
     ignition_ids = [fire_id]
 
-    if parcels is not None:
+    if actual_weather:
+        # ── Actual-weather hindcast: single deterministic simulation ──
+        # Look up alarm/containment dates from fire perimeters
+        import pandas as pd
+        perim = gpd.read_parquet(RAW_DATA_DIR / "fire_history" / "fire_perimeters.parquet")
+        perim_match = perim[
+            (perim["fire_name"] == fire[name_col]) & (perim["year_"] == fire["year_"])
+        ] if name_col else perim[perim["year_"] == fire["year_"]]
+
+        if len(perim_match) > 0:
+            row_p = perim_match.iloc[0]
+            alarm_date = pd.to_datetime(row_p["alarm_date"], unit="ms", errors="coerce")
+            cont_date = pd.to_datetime(row_p["cont_date"], unit="ms", errors="coerce")
+            if pd.isna(alarm_date):
+                logger.error("No alarm_date for this fire — cannot run actual weather")
+                return
+            logger.info(f"Actual weather: {alarm_date.date()} → {cont_date.date() if pd.notna(cont_date) else '?'}")
+        else:
+            logger.error("Fire not found in perimeters — cannot run actual weather")
+            return
+
+        mc_result = engine.run_actual_weather(
+            ignition_point=(ix, iy),
+            alarm_date=alarm_date,
+            cont_date=cont_date if pd.notna(cont_date) else None,
+        )
+        mc_result.save(fire_output_dir / "burn_probability_actual.tif")
+
+    elif parcels is not None:
         result = engine.run_per_ignition(
             ignition_points=ignition_points,
             ignition_ids=ignition_ids,
@@ -328,6 +365,11 @@ def main():
         "--seed", type=int, default=42,
         help="Base random seed",
     )
+    parser.add_argument(
+        "--actual-weather", action="store_true",
+        help="Use actual historical weather from the fire's alarm date "
+             "instead of random sampling. Output goes to <output-dir>/actual_weather/",
+    )
     args = parser.parse_args()
 
     run_fire(
@@ -340,6 +382,7 @@ def main():
         weather_samples=args.weather_samples,
         output_dir=args.output_dir,
         seed=args.seed,
+        actual_weather=args.actual_weather,
     )
 
 

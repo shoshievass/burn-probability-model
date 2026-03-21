@@ -101,6 +101,11 @@ def main():
         "--skip-existing", action="store_true",
         help="Skip fires whose output directory already exists",
     )
+    parser.add_argument(
+        "--actual-weather", action="store_true",
+        help="Use actual historical weather instead of random sampling. "
+             "Output goes to <output-dir>/actual_weather/",
+    )
     args = parser.parse_args()
 
     import geopandas as gpd
@@ -114,22 +119,31 @@ def main():
 
     if args.skip_existing:
         before = len(indices)
-        indices = [
-            i for i in indices
-            if not (
-                (output_dir / f"fire_{i:04d}" / "burn_probability.tif").exists()
-                or (output_dir / f"fire_{i:04d}" / "burn_probability_aggregate.tif").exists()
-            )
-        ]
+        if args.actual_weather:
+            # Actual-weather outputs go to actual_weather/ subdirectory
+            indices = [
+                i for i in indices
+                if not (output_dir / "actual_weather" / f"fire_{i:04d}" / "burn_probability_actual.tif").exists()
+            ]
+        else:
+            indices = [
+                i for i in indices
+                if not (
+                    (output_dir / f"fire_{i:04d}" / "burn_probability.tif").exists()
+                    or (output_dir / f"fire_{i:04d}" / "burn_probability_aggregate.tif").exists()
+                )
+            ]
         logger.info(f"Skipping {before - len(indices)} already-completed fires")
 
+    mode = "ACTUAL WEATHER" if args.actual_weather else "SIMULATED WEATHER"
     logger.info("=" * 60)
-    logger.info(f"TOP FIRES SIMULATION — LOCAL")
+    logger.info(f"TOP FIRES SIMULATION — LOCAL ({mode})")
     logger.info("=" * 60)
     logger.info(f"Manifest: {args.manifest} ({n_total} fires)")
     logger.info(f"Running fires {args.start}..{end} ({len(indices)} fires)")
     logger.info(f"Workers: {args.workers}")
-    logger.info(f"Weather samples: {args.weather_samples}")
+    if not args.actual_weather:
+        logger.info(f"Weather samples: {args.weather_samples}")
     logger.info(f"Output: {output_dir}")
     logger.info("=" * 60)
 
@@ -145,6 +159,7 @@ def main():
             "weather_samples": args.weather_samples,
             "output_dir": output_dir,
             "seed": args.seed,
+            "actual_weather": args.actual_weather,
         }
         for i in indices
     ]
