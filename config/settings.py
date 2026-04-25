@@ -49,7 +49,13 @@ class IgnitionModelConfig:
 
 @dataclass
 class SpreadModelConfig:
-    """Configuration for fire spread model (FlamMap)."""
+    """Configuration for fire spread model (FlamMap).
+
+    Fuel and canopy inputs come from LANDFIRE LF2016 Remap (code 200), the
+    closest downloadable substitute for the retired LF2014 fuels — chosen
+    so the landscape matches the era of the historical-weather hindcasts.
+    See docs/landfire_hindcast_fuels_memo.pdf.
+    """
     flammap_path: str = "/usr/local/bin/flammap"  # Adjust to actual install path
     landscape_resolution: int = 30  # LANDFIRE native resolution
     output_resolution: int = 30  # Native resolution for Monte Carlo

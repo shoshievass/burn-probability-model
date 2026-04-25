@@ -248,3 +248,54 @@ Attempted replacing the Python `set` frontier with a boolean `is_frontier` numpy
 4. **Crown fire:** The current model only simulates surface fire. Adding Van Wagner (1977) crown fire initiation would improve predictions in dense conifer forests.
 
 5. **Validation at scale:** The 0.87 AUC was measured on the Sonoma County pilot with 42 fires. The statewide run (298 fires) needs its own validation pass, comparing simulated burn probability to actual fire perimeters.
+
+---
+
+## 9. Switch to LF2016 Remap fuels (April 2026)
+
+The actual-weather hindcast mode (commit `bc59c80`) replays the real GridMET
+weather for each fire's containment window. But the LANDFIRE fuel inputs
+were locked to LF2023 — i.e., the modern landscape with a decade of post-
+fire regrowth, harvest, treatments, and insect mortality already baked in.
+For a 2014 fire that's a noticeable mismatch.
+
+The ideal fix would be LF2014 (code 140), which encodes disturbances
+through 2013-2014. But LANDFIRE retired the LF2014 FBFM40 product in 2023
+— only four NGDA layers (ESP, EVC, FRG, FCC) survived, and none of them
+are fuels. Getting the retired fuels requires a help-desk ticket and
+manual delivery.
+
+**Adopted: LF2016 Remap (code 200) as the single fuels source.** This is
+the earliest LANDFIRE FBFM40 still on the self-serve download portal. It
+represents 2015-2016 landscape conditions — 1-2 years of disturbance drift
+versus the 2014 target, much less than the ~10-year drift we had from
+LF2023. The full memo with the version table and the help-desk path for
+LF2014 fuels is in `docs/landfire_hindcast_fuels_memo.pdf`.
+
+**Wiring.** The downstream spread/landscape code never cared which LANDFIRE
+version it was reading; only the download path was hardcoded:
+
+| File | Change |
+|------|--------|
+| `scripts/download_landfire_bulk.py` | Repointed `LANDFIRE_BASE` at the LF2016 URL, added CBH and CBD to the product list (full canopy stack), and updated `extract_tif` to pick the deepest .tif so the LF2016 nested archive layout (`LF2016_FBFM40_CONUS/LF2016_FBFM40_CONUS.tif`) extracts correctly. |
+| `src/data_acquisition/landfire.py` | `LANDFIRE_VERSION` is now `"200"`. The REST-API zip extractor uses the same deepest-.tif rule. |
+| `config/settings.py` | Inline note in `SpreadModelConfig` documenting the LF2016 Remap choice. No new config knobs — fuels version is a property of the codebase, not a per-run option. |
+
+**Why no configurability.** We considered keeping a `--landfire-version`
+flag so LF2023 and LF2016 Remap could coexist for sensitivity comparisons,
+but the modeling decision is upstream of the run — every official run
+uses LF2016 Remap. Configurability would be dead code carrying maintenance
+cost. If we ever do want a sensitivity sweep, the version table is two
+lines of code away.
+
+**Canopy layers (CBH, CBD).** Pulled now alongside FBFM40, CC, CH so the
+full canopy stack is staged for the eventual crown-fire integration. The
+current spread model is surface-only and ignores them, but having them on
+disk means the next step is a code change rather than a 6 GB redownload.
+
+**Caveats worth recording.** Topography (elevation, slope, aspect) stays
+on the LF2023-era 3DEP DEM — terrain is time-invariant at this scale per
+memo §7. If a paper goes out using LF2016 Remap as a stand-in for 2014,
+it should disclose the 1-2 year drift and ideally run a sensitivity
+check on a few fires using a different vintage to bound how much fuels-
+vintage actually moves the hindcast predictions.
