@@ -152,6 +152,15 @@ def clip_and_reproject(
         width = int((dst_bounds[2] - dst_bounds[0]) / resolution)
         height = int((dst_bounds[3] - dst_bounds[1]) / resolution)
 
+        # Use a single canonical nodata sentinel for the output. LANDFIRE
+        # CONUS rasters use -9999 internally, but the source profile's
+        # ``nodata`` attribute is sometimes 32767 (the int16 sentinel) — and
+        # ``np.empty``-initialized output strips would carry 32767 through to
+        # cells that fall outside the source extent. Pinning everything to
+        # -9999 collapses both kinds of nodata into a single value that
+        # downstream code (rasterio's ``src.nodata`` filter) handles cleanly.
+        OUT_NODATA = -9999
+
         profile = {
             "driver": "GTiff",
             "dtype": src.dtypes[0],
@@ -161,7 +170,7 @@ def clip_and_reproject(
             "crs": dst_crs,
             "transform": transform,
             "compress": "lzw",
-            "nodata": src.nodata,
+            "nodata": OUT_NODATA,
             "tiled": True,
             "blockxsize": 512,
             "blockysize": 512,
@@ -175,14 +184,18 @@ def clip_and_reproject(
                 n_rows = min(strip_rows, height - row_start)
                 out_window = rasterio.windows.Window(0, row_start, width, n_rows)
                 strip_transform = rasterio.windows.transform(out_window, transform)
-                strip = np.empty((1, n_rows, width), dtype=src.dtypes[0])
+                # Pre-fill with OUT_NODATA so cells outside the source extent
+                # are tagged correctly even when reproject leaves them alone.
+                strip = np.full((1, n_rows, width), OUT_NODATA, dtype=src.dtypes[0])
                 reproject(
                     source=rasterio.band(src, 1),
                     destination=strip,
                     src_transform=src.transform,
                     src_crs=src.crs,
+                    src_nodata=src.nodata,
                     dst_transform=strip_transform,
                     dst_crs=dst_crs,
+                    dst_nodata=OUT_NODATA,
                     resampling=resampling,
                 )
                 dst.write(strip[0], 1, window=out_window)
