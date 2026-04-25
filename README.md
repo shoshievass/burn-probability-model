@@ -125,8 +125,8 @@ Weather is drawn from **GridMET** (4km daily, 2010–2024) covering all of Calif
 | Fire Ignition Points | Point | NIFC WFIGS Incident Locations |
 | Fire Perimeters | Polygon | CAL FIRE FRAP (data.ca.gov) |
 | Digital Elevation Model | 30m | USGS 3DEP |
-| Fuel Models (FBFM40) | 30m | LANDFIRE 2023 |
-| Canopy Cover/Height | 30m | LANDFIRE 2023 |
+| Fuel Models (FBFM40) | 30m | LANDFIRE 2016 Remap |
+| Canopy (CC, CH, CBH, CBD) | 30m | LANDFIRE 2016 Remap |
 | Weather (GridMET) | 4km daily | Climatology Lab |
 | Building Footprints | Polygon | OSM / Microsoft |
 
@@ -151,6 +151,13 @@ python scripts/download_gridmet.py --region sonoma
 python scripts/download_california.py
 python scripts/download_landfire_bulk.py
 ```
+
+Fuel and canopy inputs come from LANDFIRE LF2016 Remap so the landscape
+matches the era of the historical-weather hindcasts. LF2014 fuels were
+retired by LANDFIRE in 2023; LF2016 Remap is the closest downloadable
+substitute (1-2 years of disturbance drift). See
+[docs/landfire_hindcast_fuels_memo.pdf](docs/landfire_hindcast_fuels_memo.pdf)
+for the full version table and rationale.
 
 ### 3. Run Top Fires (Statewide, Recommended)
 

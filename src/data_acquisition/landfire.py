@@ -31,12 +31,18 @@ LANDFIRE_PRODUCTS = {
     "ELEV": "Elevation",
 }
 
+# We use LF2016 Remap (code 200) so the fuels match the 2014-era landscape
+# of the historical-weather hindcasts. LF2014 fuels were retired by LANDFIRE
+# in 2023; LF2016 Remap is the closest downloadable substitute (1-2 years of
+# disturbance drift). See docs/landfire_hindcast_fuels_memo.pdf.
+LANDFIRE_VERSION = "200"
+
 
 def download_landfire_products(
     products: Optional[List[str]] = None,
     bounds: Optional[Tuple[float, float, float, float]] = None,
     output_dir: Optional[Path] = None,
-    version: str = "230",  # LANDFIRE 2023
+    version: str = LANDFIRE_VERSION,  # LF2016 Remap
 ) -> dict:
     """
     Download LANDFIRE products for a region.
@@ -54,7 +60,8 @@ def download_landfire_products(
     output_dir : Path, optional
         Directory to save data
     version : str
-        LANDFIRE version (e.g., "230" for 2023)
+        LFPS numeric LANDFIRE version code. Defaults to ``"200"`` (LF2016
+        Remap), the version we use for historical hindcasts.
 
     Returns
     -------
@@ -117,7 +124,7 @@ def download_landfire_via_api(
     product: str,
     bounds: Tuple[float, float, float, float],
     output_dir: Path,
-    version: str = "230",
+    version: str = LANDFIRE_VERSION,
 ) -> Optional[Path]:
     """
     Download LANDFIRE product via REST API.
@@ -201,19 +208,20 @@ def download_landfire_via_api(
 
                 output_path = output_dir / f"{product}_LF{version}.tif"
 
-                # Handle zip file
+                # LF2016 Remap nests the .tif inside a per-product directory —
+                # pick the deepest .tif so the nested layout extracts correctly.
                 if download_url.endswith(".zip"):
                     with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
                         tmp.write(download_response.content)
                         tmp_path = Path(tmp.name)
 
                     with zipfile.ZipFile(tmp_path, "r") as zf:
-                        for name in zf.namelist():
-                            if name.endswith(".tif"):
-                                zf.extract(name, output_dir)
-                                extracted = output_dir / name
-                                extracted.rename(output_path)
-                                break
+                        tif_names = [n for n in zf.namelist() if n.endswith(".tif")]
+                        if tif_names:
+                            name = max(tif_names, key=len)
+                            zf.extract(name, output_dir)
+                            extracted = output_dir / name
+                            extracted.rename(output_path)
 
                     tmp_path.unlink()
                 else:

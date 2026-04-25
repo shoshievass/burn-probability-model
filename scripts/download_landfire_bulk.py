@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Download LANDFIRE LF2023 CONUS products and clip to California at 30m.
+"""Download LANDFIRE LF2016 Remap CONUS products and clip to California at 30m.
 
 Downloads pre-built nationwide GeoTIFFs from the LANDFIRE Full Extent
 Downloads page, then clips and reprojects to EPSG:3310 at 30m resolution.
 
 This is far more reliable than the ImageServer REST API, which rate-limits
 and fails on large requests.
+
+LF2016 Remap (code 200, landscape year 2015-2016) is the version we use for
+the historical-weather hindcasts. It is the earliest LANDFIRE FBFM40 still
+on the self-serve portal — LF2014 fuels were retired in 2023 — and it
+introduces only 1-2 years of disturbance drift versus the 2014 target. See
+docs/landfire_hindcast_fuels_memo.pdf for the full version table and
+rationale.
 """
 
 import argparse
@@ -29,24 +36,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# LANDFIRE LF2023 CONUS bulk downloads
-LANDFIRE_BASE = "https://www.landfire.gov/data-downloads/CONUS_LF2023"
+# LF2016 Remap CONUS bulk downloads. MD5s are not yet known — they will be
+# captured on the first successful run and pinned here as a cache-integrity
+# backstop. CBH and CBD are pulled alongside FBFM40/CC/CH so the full canopy
+# stack is on disk for the eventual crown-fire integration (see issue).
+LANDFIRE_BASE = "https://landfire.gov/data-downloads/CONUS_LF2016"
+ZIP_TEMPLATE = "LF2016_{product}_CONUS.zip"
 PRODUCTS = {
-    "FBFM40": {
-        "url": f"{LANDFIRE_BASE}/LF2023_FBFM40_CONUS.zip",
-        "md5": "6f8404d0c77453e53f2185634bee97d8",
-        "size_gb": 3.27,
-    },
-    "CC": {
-        "url": f"{LANDFIRE_BASE}/LF2023_CC_CONUS.zip",
-        "md5": "ba1e6673164c6168c107222e1703b978",
-        "size_gb": 1.94,
-    },
-    "CH": {
-        "url": f"{LANDFIRE_BASE}/LF2023_CH_CONUS.zip",
-        "md5": "68cc4e7dee7f550013cb0e57f592ee82",
-        "size_gb": 1.86,
-    },
+    "FBFM40": {"md5": None, "size_gb": 3.11},  # Scott & Burgan 40 surface fuels
+    "CC":     {"md5": None, "size_gb": 1.92},  # Canopy Cover
+    "CH":     {"md5": None, "size_gb": 1.85},  # Canopy Height
+    "CBH":    {"md5": None, "size_gb": 2.32},  # Canopy Base Height (crown fire)
+    "CBD":    {"md5": None, "size_gb": 1.92},  # Canopy Bulk Density (crown fire)
 }
 
 # California bounding box (EPSG:3310 California Albers, approximate)
@@ -98,13 +99,19 @@ def download_file(url: str, dest: Path, expected_md5: str = None) -> Path:
 
 
 def extract_tif(zip_path: Path, output_dir: Path) -> Path:
-    """Extract the .tif file from a LANDFIRE zip archive."""
+    """Extract the .tif file from a LANDFIRE zip archive.
+
+    LF2016 Remap nests the GeoTIFF inside a per-product directory of the
+    same stem (e.g. ``LF2016_FBFM40_CONUS/LF2016_FBFM40_CONUS.tif``), with
+    a sibling ``README_LF.txt`` at the archive root. We pick the longest
+    .tif name so the nested raster wins over any incidental siblings.
+    """
     with zipfile.ZipFile(zip_path) as zf:
         tif_names = [n for n in zf.namelist() if n.lower().endswith(".tif")]
         if not tif_names:
             raise FileNotFoundError(f"No .tif file found in {zip_path}")
 
-        tif_name = tif_names[0]
+        tif_name = max(tif_names, key=len)
         logger.info(f"Extracting {tif_name} from {zip_path.name}")
         zf.extract(tif_name, output_dir)
         return output_dir / tif_name
@@ -185,8 +192,13 @@ def clip_and_reproject(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Download LANDFIRE bulk data for CA")
-    parser.add_argument("--products", nargs="+", default=["FBFM40", "CC", "CH"])
+    parser = argparse.ArgumentParser(
+        description="Download LANDFIRE LF2016 Remap bulk data for CA"
+    )
+    parser.add_argument(
+        "--products", nargs="+",
+        default=["FBFM40", "CC", "CH", "CBH", "CBD"],
+    )
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--keep-zip", action="store_true", help="Keep zip files after extraction")
     args = parser.parse_args()
@@ -196,7 +208,7 @@ def main():
     zip_dir.mkdir(parents=True, exist_ok=True)
 
     logger.info("=" * 60)
-    logger.info("LANDFIRE BULK DOWNLOAD — LF2023 CONUS")
+    logger.info("LANDFIRE BULK DOWNLOAD — LF2016 Remap CONUS")
     logger.info("=" * 60)
 
     for product in args.products:
@@ -205,7 +217,9 @@ def main():
             continue
 
         info = PRODUCTS[product]
-        logger.info(f"\n--- {product} ({info['size_gb']:.1f} GB) ---")
+        size_gb = info.get("size_gb")
+        size_str = f"{size_gb:.1f} GB" if size_gb is not None else "size unknown"
+        logger.info(f"\n--- {product} ({size_str}) ---")
 
         # Check if final clipped product already exists
         final_path = output_dir / f"{product}.tif"
@@ -217,23 +231,37 @@ def main():
                     continue
 
         # Download zip
-        zip_path = zip_dir / f"LF2023_{product}_CONUS.zip"
-        download_file(info["url"], zip_path, info["md5"])
+        zip_filename = ZIP_TEMPLATE.format(product=product)
+        zip_url = f"{LANDFIRE_BASE}/{zip_filename}"
+        zip_path = zip_dir / zip_filename
+        download_file(zip_url, zip_path, info["md5"])
 
         # Extract
         conus_tif = extract_tif(zip_path, output_dir / "conus")
 
-        # Clip to CA and reproject
+        # Clip to CA and reproject. FBFM40 holds categorical fuel-model codes
+        # so it must use nearest-neighbor; the other layers are continuous.
         resamp = Resampling.nearest if product == "FBFM40" else Resampling.bilinear
         clip_and_reproject(conus_tif, final_path, resampling=resamp)
 
-        # Clean up CONUS tif (keep zip if requested)
+        # Clean up the per-product extract dirs and the CONUS tif. LF2016
+        # archives nest at variable depth (e.g. LF2016_FBFM40_CONUS/x.tif vs
+        # LF2016_CBD_CONUS/Tif/x.tif), so walk upward removing empty dirs
+        # until we hit the shared conus/ dir.
         conus_tif.unlink(missing_ok=True)
+        conus_dir = output_dir / "conus"
+        d = conus_tif.parent
+        while d != conus_dir and d.is_dir():
+            try:
+                d.rmdir()
+            except OSError:
+                break
+            d = d.parent
         if not args.keep_zip:
             zip_path.unlink(missing_ok=True)
 
     logger.info("\n" + "=" * 60)
-    logger.info("LANDFIRE BULK DOWNLOAD COMPLETE")
+    logger.info("LANDFIRE BULK DOWNLOAD COMPLETE — LF2016 Remap")
     logger.info("=" * 60)
     for product in args.products:
         p = output_dir / f"{product}.tif"
